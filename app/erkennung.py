@@ -9,13 +9,14 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 16                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 17                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
 ITEM = 1365 / 11025        # Abstand zweier Werte im Ton-Abdruck in Sekunden
 POP = np.array([bin(i).count('1') for i in range(65536)], dtype=np.uint8)
 SICHER, MITTEL, UNSICHER = 'sicher', 'mittel', 'unsicher'
+WACKLIG = 'wacklig'        # wird eingetragen, steht aber zum freiwilligen Nachsehen auf der Seite
 laufend = {}               # ziel -> {'pid', 'datei', 'dauer', 'pausiert'} der gerade laufenden Messungen
 
 
@@ -739,6 +740,7 @@ def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=10):
             treffer |= (v[:n] @ w.T).max(1) > gleich
         treffer &= gut[:n]
         treffer[:3 * FPS] = False
+        m['gesehen'] = (treffer, gut[:n])
         fund = None
         strecken = laeufe(treffer, 20 * FPS)
         if strecken and strecken[0][0] <= 25 * FPS:
@@ -791,13 +793,76 @@ def staffel(ms, davor=()):
     return [dict({k: v for k, v in (('Recap', r), ('Intro', t), ('Outro', a)) if v}, quote=q) for r, t, a, q in zip(rb, fest, ab, quoten)]
 
 
+def ausschnitt(m, von, n):
+    """n kleine Bilder ab Sekunde von, None wenn es dort nicht genug gibt"""
+    k = int(round(von * FPS))
+    b = m['bilder'][max(0, k):max(0, k) + n]
+    return b.reshape(len(b), -1).astype(np.float32) if k >= -2 and len(b) == n else None
+
+
+def abstand(m, von, n, vorlagen):
+    """Wie verschieden sind die Bilder ab von von den drei aehnlichsten Vorlagen? Ein Bild Versatz ist erlaubt."""
+    best = []
+    for v in vorlagen:
+        w = [float(np.abs(a - v).mean()) for a in (ausschnitt(m, von + d / FPS, n) for d in (-1, 0, 1)) if a is not None]
+        if w:
+            best.append(min(w))
+    return float(np.mean(sorted(best)[:3])) if len(best) >= 3 else None
+
+
+def schiedsrichter(m, art, wir, jf, vorlagen):
+    """Welche der beiden Zeiten zeigt die richtigen Bilder? Rueckgabe: ('wir'|'jellyfin'|None, klar?)
+    vorlagen: [(messung, (von, bis))] sichere Funde der anderen Folgen"""
+    if art == 'Recap':
+        # gehoert das Stueck zwischen den beiden Enden noch zum Rueckblick? Dann kamen seine Bilder schon in frueheren Folgen vor
+        if 'Texttafel' in wir[3]:
+            return 'wir', True  # die Tafel am Ende jedes Rueckblicks dieser Serie ist eindeutig
+        if 'gesehen' not in m or abs(wir[1] - jf[1]) <= 3:
+            return None, False
+        treffer, gut = m['gesehen']
+        a, b = sorted((wir[1], jf[1]))
+        teil = slice(int(a * FPS), int(b * FPS))
+        if b * FPS > len(gut) + 2 or gut[teil].sum() < 2 * FPS:
+            return None, False
+        q = treffer[teil].sum() / gut[teil].sum()
+        laenger, kuerzer = ('wir', 'jellyfin') if wir[1] > jf[1] else ('jellyfin', 'wir')
+        # Auch im Rueckblick sind manche Bilder neu. Gegen das laengere Stueck spricht nur, wenn kurz vorher noch fast alles bekannt war
+        vor = slice(max(0, int((a - 15) * FPS)), int(a * FPS))
+        davor = treffer[vor].sum() / max(1, gut[vor].sum())
+        return (laenger if q >= .3 else kuerzer), bool(q >= .6 or (q <= .1 and davor >= .6 and gut[teil].sum() >= 6 * FPS))
+    werte = []
+    for z in (wir, jf):
+        if art == 'Outro':
+            n = 8 * FPS
+            werte.append(abstand(m, z[0], n, [v for v in (ausschnitt(x, y[0], n) for x, y in vorlagen) if v is not None]))
+        else:
+            n = int(min(6, z[1] - z[0]) * FPS)
+            beginn = abstand(m, z[0], n, [v for v in (ausschnitt(x, y[0], n) for x, y in vorlagen) if v is not None])
+            ende = abstand(m, z[1] - n / FPS, n, [v for v in (ausschnitt(x, y[1] - n / FPS, n) for x, y in vorlagen) if v is not None])
+            werte.append(None if beginn is None or ende is None else (beginn + ende) / 2)
+    if None in werte:
+        return None, False
+    a, b = werte
+    return ('wir' if a <= b else 'jellyfin'), min(a, b) < .6 * max(a, b) and abs(a - b) >= 1.5 and min(a, b) < 15
+
+
 def zweite_meinung(ms, funde, jf):
     """Jellyfins eigene Funde als zweite Meinung. jf: je Folge {art: (von, bis)}
-    Einig: dann ist die Zeit sicher. Nur Jellyfin: uebernehmen, wenn es zu den sicheren Funden der Staffel passt."""
+    Einig: dann ist die Zeit sicher. Nur Jellyfin: uebernehmen, wenn es zu den sicheren Funden der Staffel passt.
+    Uneinig: die Bilder entscheiden. Kam Jellyfins Zeit zum Zug, steht die eigene als fuenfter Wert dabei."""
     def sicher(art):
         return [(m, x[art]) for m, x in zip(ms, funde) if art in x and x[art][2] == SICHER]
     reste = [m['dauer'] - z[0] for m, z in sicher('Outro')]
     intros, rueck = [z for _, z in sicher('Intro')], [z[1] for _, z in sicher('Recap')]
+    # Liegt Jellyfin in mehreren Folgen gleich weit daneben (etwa weil es den Abspann ueber Bildern nie mitzaehlt), ist das
+    # kein Zweifel an der einzelnen Folge
+    weg = {}
+    for x, j in zip(funde, jf):
+        for art in j:
+            if art in x and x[art][2] == SICHER and art != 'Recap':
+                d = (j[art][0] - x[art][0], 0 if art == 'Outro' else j[art][1] - x[art][1])
+                if max(map(abs, d)) > 3:
+                    weg.setdefault(art, []).append(d)
     out = []
     for m, x, j in zip(ms, funde, jf):
         neu = dict(x)
@@ -808,6 +873,19 @@ def zweite_meinung(ms, funde, jf):
                     # Musik aus nur einer anderen Folge: Jellyfin vergleicht genauso und irrt sich dann genauso
                     stufe = MITTEL if wir[3].startswith('nur in einer anderen Folge') else SICHER
                     neu[art] = (wir[0], wir[1], stufe, wir[3] + ', Jellyfin sagt dasselbe')
+                elif abs(wir[0] - von) > 3 or (art != 'Outro' and abs(wir[1] - bis) > 3):
+                    d = (von - wir[0], 0 if art == 'Outro' else bis - wir[1])
+                    if wir[2] == SICHER and sum(abs(d[0] - a) <= 2 + .12 * abs(d[0]) and abs(d[1] - b) <= 2 for a, b in weg.get(art, [])) >= 5:
+                        continue
+                    besser, klar = schiedsrichter(m, art, wir, (von, bis), [(n, z) for n, z in sicher(art) if n is not m])
+                    if not klar and wir[2] == SICHER:
+                        besser = 'wir'
+                    if besser == 'wir':
+                        neu[art] = (wir[0], wir[1], SICHER if klar else WACKLIG, wir[3] + (
+                            ', die Bilder passen besser als bei Jellyfin' if klar else ', Jellyfin hat eine andere Zeit'))
+                    else:
+                        neu[art] = (von, min(bis, m.get('angabe', m['dauer'])), SICHER if klar else WACKLIG,
+                                    'Zeit von Jellyfin, ' + ('die Bilder passen besser' if klar else 'unsere Erkennung hat eine andere'), tuple(wir[:2]))
                 continue
             if art == 'Outro':
                 passt = von < m['dauer'] - 10 and sum(abs(m['dauer'] - von - r) <= 6 for r in reste) >= 3

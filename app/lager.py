@@ -36,6 +36,8 @@ def start():
         CREATE TABLE IF NOT EXISTS bisher(id TEXT PRIMARY KEY, zeiten TEXT);''')
         if 'neu' not in [r[1] for r in db.execute('PRAGMA table_info(folge)')]:
             db.execute('ALTER TABLE folge ADD COLUMN neu INT DEFAULT 0')
+        if 'wir' not in [r[1] for r in db.execute('PRAGMA table_info(zeit)')]:
+            db.execute('ALTER TABLE zeit ADD COLUMN wir TEXT')
     os.chmod(os.path.join(ORDNER, 'erkennung.db'), 0o600)
 
 
@@ -100,9 +102,9 @@ def zeiten_merken(nummer, funde):
             gleich = a and abs(a['von'] - f[0]) < 3 and abs(a['bis'] - f[1]) < 3
             if a and a['urteil'] in ('passt', 'keins'):
                 continue  # vom Nutzer bestaetigt oder berichtigt
-            db.execute('INSERT OR REPLACE INTO zeit VALUES(?,?,?,?,?,?,?,?,?,?)', (
+            db.execute('INSERT OR REPLACE INTO zeit(id,art,von,bis,sicher,grund,urteil,ein_von,ein_bis,vorher,wir) VALUES(?,?,?,?,?,?,?,?,?,?,?)', (
                 nummer, art, f[0], f[1], f[2], f[3], a['urteil'] if gleich else '', a['ein_von'] if a else None,
-                a['ein_bis'] if a else None, a['vorher'] if a else None))
+                a['ein_bis'] if a else None, a['vorher'] if a else None, json.dumps(f[4]) if len(f) > 4 else None))
 
 
 def bisher(nummer, zeiten):

@@ -145,7 +145,7 @@ def funde_melden(name, da, ms, funde):
         fehlt = [f['nr'] for f in da if f['nr'] not in werte]
         fremd = ['E%d: %.0f s' % (n, w) for n, w in werte.items() if abs(w - mitte) > weite and sum(abs(w - x) <= weite for x in werte.values()) < 3] if art != 'Recap' else []
         unsicher = [f['nr'] for f, x in zip(da, funde) if art in x and x[art][2] != erkennung.SICHER]
-        auffaellig |= bool(unsicher or fremd or (fehlt and art == 'Outro') or (art == 'Intro' and len(da) >= 4 and len(fehlt) > .25 * len(da)))
+        auffaellig |= bool(unsicher or fremd or (fehlt and art == 'Outro') or (art == 'Intro' and len(da) >= 4 and len(fehlt) > .25 * len(da) and len(werte) > max(2, .15 * len(da))))
         teile.append('%s %d/%d, üblich %.0f s%s%s%s%s' % (
             titel, len(werte), len(da), mitte, ' vor Ende' if art == 'Outro' else '',
             ', fehlt bei ' + ', '.join('E%d' % n for n in fehlt) if fehlt and art != 'Recap' else '',
@@ -161,7 +161,7 @@ def funde_melden(name, da, ms, funde):
         lager.tu('INSERT OR REPLACE INTO ueberblick VALUES(?,?,?,?)', da[0]['serie'], da[0]['staffel'], ' | '.join(teile), 1 if auffaellig else 2 if ohne_intro else 0)
 
 
-def vergleich_merken(name, da, ms, eigene, jf):
+def vergleich_merken(name, da, ms, eigene, jf, alle):
     """Eine Zeile je Staffel: wo liegen Jellyfin und die eigene Erkennung auseinander?"""
     if not da:
         return
@@ -184,6 +184,12 @@ def vergleich_merken(name, da, ms, eigene, jf):
             anders |= any(k != 'nur wir' for k in gruppen) or (art == 'Outro' and bool(gruppen))
             teile.append(titel + ': ' + ', '.join(['%d gleich' % gleich] + ['%s bei %d (%s%s)' % (k, len(v), ', '.join(v[:10]), ' …' if len(v) > 10 else '')
                                                                        for k, v in gruppen.items()]))
+    wahl = {'Bilder für uns': 'besser als bei Jellyfin', 'Bilder für Jellyfin': 'die Bilder passen besser', 'unklar': None}
+    for wort, grund in wahl.items():
+        n = ['%s E%d' % (NAMEN[a], f['nr']) for f, x in zip(da, alle) for a in NAMEN if a in x and (
+            x[a][3].endswith(grund) if grund else x[a][2] == erkennung.WACKLIG)]
+        if n:
+            teile.append('%s: %d (%s%s)' % (wort, len(n), ', '.join(n[:12]), ' …' if len(n) > 12 else ''))
     text = ' | '.join(teile)
     lager.tu('INSERT OR REPLACE INTO vergleich VALUES(?,?,?,?)', da[0]['serie'], da[0]['staffel'], text, int(anders))
     if text:
@@ -310,14 +316,14 @@ def pruefe_staffel(j, serie, staffel, selbst):
         lager.tu('UPDATE folge SET dauer=? WHERE id=?', m['angabe'], f['id'])
     protokoll.schreib('%s: %d Folgen verglichen in %.0f s' % (name, len(da), time.time() - beginn))
     funde_melden(name, da, ms, alle)
-    vergleich_merken(name, da, ms, eigene, jf)
+    vergleich_merken(name, da, ms, eigene, jf, alle)
     gut = 0
     if selbst or lager.wert('sofort') == '1':
         lage['text'] = name + ': sichere Zeiten werden eingetragen'
         bekannt = {f['nr'] for f in da}
         for f, fund in zip(da, alle):
             ueberholt(j, f, name, fund)
-            for z in lager.lies("SELECT * FROM zeit WHERE id=? AND urteil NOT IN ('falsch','keins') AND (sicher='sicher' OR urteil='passt')", f['id']):
+            for z in lager.lies("SELECT * FROM zeit WHERE id=? AND urteil NOT IN ('falsch','keins') AND (sicher IN ('sicher','wacklig') OR urteil='passt')", f['id']):
                 if z['ein_von'] is not None:
                     if abs(z['von'] - z['ein_von']) < 1 and abs(z['bis'] - z['ein_bis']) < 1 and f['id'] not in frisch:
                         continue
@@ -492,7 +498,7 @@ def berichtigen(nummer, art, von, bis, jellyfin=False):
     melde_urteil(nummer, art, 'VON JELLYFIN' if jellyfin else 'BERICHTIGT', alt[0] if alt else None, ', richtig ist %s' % spanne((von, bis)))
     grund = 'von Jellyfin übernommen' if jellyfin else 'von dir eingegeben'
     if alt:
-        lager.tu("UPDATE zeit SET von=?, bis=?, sicher='sicher', grund=?, urteil='passt' WHERE id=? AND art=?", von, bis, grund, nummer, art)
+        lager.tu("UPDATE zeit SET von=?, bis=?, sicher='sicher', grund=?, urteil='passt', wir=NULL WHERE id=? AND art=?", von, bis, grund, nummer, art)
     else:
         lager.tu("INSERT INTO zeit(id,art,von,bis,sicher,grund,urteil) VALUES(?,?,?,?,'sicher',?,'passt')", nummer, art, von, bis, grund)
     eintragen(j, lager.lies('SELECT * FROM zeit WHERE id=? AND art=?', nummer, art)[0], zwang=True)

@@ -21,7 +21,7 @@ from jellyfin import Fehler, Jellyfin
 BILDER = os.path.join(lager.ORDNER, 'bilder')
 KENNUNG = re.compile(r'^[0-9a-fA-F-]{32,36}$')
 zugleich = threading.Semaphore(2)
-ANSCHAUEN = "urteil='' AND ein_von IS NULL AND sicher!='sicher'"
+ANSCHAUEN = "urteil='' AND ((ein_von IS NULL AND sicher!='sicher') OR sicher='wacklig')"
 wissen = {'zeit': 0, 'version': '', 'skipper': ''}
 
 
@@ -53,7 +53,7 @@ def zeilen(wo, *a):
                         LEFT JOIN bisher b ON b.id=f.id WHERE ''' + wo + ' ORDER BY f.sname, f.staffel, f.nr', *a)
     for r in out:
         r['bisher'] = json.loads(r['bisher'] or '{}')
-        r['zeiten'] = {z['art']: z for z in lager.lies('SELECT art,von,bis,sicher,grund,urteil,ein_von,ein_bis,vorher FROM zeit WHERE id=?', r['id'])}
+        r['zeiten'] = {z['art']: z for z in lager.lies('SELECT art,von,bis,sicher,grund,urteil,ein_von,ein_bis,vorher,wir FROM zeit WHERE id=?', r['id'])}
         r['jf'] = arbeit.von_jellyfin(r['id'], r['bisher'], r['zeiten'])
     return out
 
