@@ -9,7 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 17                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 18                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -723,7 +723,7 @@ def tafeln_werten(out, tafeln):
     return neu
 
 
-def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=10):
+def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=99):
     """Bilder vom Anfang, die schon in frueheren Folgen der Staffel zu sehen waren"""
     out, kartei, anteile, quoten, tafeln, bekannte = [], [], [], [], [], []
     for m, z in davor:
@@ -745,6 +745,7 @@ def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=10):
         strecken = laeufe(treffer, 20 * FPS)
         if strecken and strecken[0][0] <= 25 * FPS:
             von, bis = strecken[0]
+            bis = bis_zum_schwarz(m, treffer, bis)
             anteil = treffer[von:bis].sum() / max(1, gut[von:bis].sum())
             if bis - von >= 10 * FPS and treffer[von:bis].sum() >= 6 * FPS and anteil >= .3:
                 fund = (0.0, bis / FPS, SICHER if anteil >= .75 and bis - von >= 15 * FPS else MITTEL,
@@ -766,6 +767,33 @@ def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=10):
             for f, q in zip(out, anteile)], quoten
 
 
+def bis_zum_schwarz(m, treffer, bis):
+    """Das Ende des Rueckblicks liegt meist an einem Schwarzbild: vereinzelte Zufallstreffer danach weglassen, ein paar neue
+    Bilder davor mitnehmen"""
+    schwarz = (m['bilder'][:len(treffer)].reshape(-1, 336) < 14).mean(1) > .95
+    idx = np.where(treffer[:bis])[0]
+    for a, b in zip(idx[:-1], idx[1:]):
+        dunkel = np.where(schwarz[a:b])[0]
+        if b - a > 8 * FPS and len(dunkel) and a >= 20 * FPS and treffer[b:bis].sum() < 4:
+            return int(a + dunkel[0])
+    dunkel = np.where(schwarz[bis:bis + 4 * FPS])[0]
+    return int(bis + dunkel[0]) if len(dunkel) else bis
+
+
+def geht_weiter(m, r, t):
+    """Beginnt der Rueckblick r mit dem Vorspann t und zeigt danach noch mindestens 10 s lang viele bekannte Bilder?"""
+    if not r or not t or 'gesehen' not in m or t[0] > 5 or r[1] - t[1] < 10:
+        return False
+    treffer, gut = (x[int(t[1] * FPS):int(r[1] * FPS)] for x in m['gesehen'])
+    return bool(gut.sum() >= 5 * FPS and treffer.sum() >= .35 * gut.sum())
+
+
+def bis_schwarz(m, t, hoechstens=20):
+    k = int(round(t[1] * FPS))
+    schwarz = np.where((m['bilder'][k + 2 * FPS:k + hoechstens * FPS].reshape(-1, 336) < 14).mean(1) > .95)[0]
+    return (t[0], (k + 2 * FPS + int(schwarz[0])) / FPS) + tuple(t[2:]) if len(schwarz) else t
+
+
 def staffel(ms, davor=()):
     """Alle Folgen einer Staffel in richtiger Reihenfolge -> je Folge {art: (von, bis, sicherheit, grund)}
     davor: die letzten Folgen der vorigen Staffel als [(messung, {art: (von, bis)})], nur als Hilfe"""
@@ -782,15 +810,22 @@ def staffel(ms, davor=()):
     fest = fester_vorspann(ms, inn)
     rb, quoten = rueckblick(ms, fest, ab, davor)
     rb = benannt(ms, 'Recap', rb)
+    # Erst ein fester Vorspann, gleich danach der Rueckblick (z. B. Arrow): dann sind auch nach dem Vorspann noch viele Bilder bekannt
+    echt = [geht_weiter(m, r, t) for m, r, t in zip(ms, rb, fest)]
+    if sum(w and r[2] == SICHER for w, r in zip(echt, rb)) >= 4:
+        rb = [r[:2] + (SICHER, r[3] + ', nach dem Vorspann wie in der Staffel') if w and r[2] == MITTEL else r for w, r in zip(echt, rb)]
     # Was in jeder Folge gleich am Anfang steht, ist kein Rueckblick
-    rb = [None if r and t and t is not alt and r[1] <= t[1] + 8 else r for r, t, alt in zip(rb, fest, inn)]
+    rb = [None if r and t and not w and t is not alt and r[1] <= t[1] + 8 else r for r, t, alt, w in zip(rb, fest, inn, echt)]
     # Ein Vorspann gleich am Beginn sieht wie ein Rueckblick aus, weil es ihn in jeder Folge gibt
-    rb = [None if r and t and t[2] != UNSICHER and min(r[1], t[1]) - t[0] > .5 * (r[1] - r[0]) else r for r, t in zip(rb, fest)]
+    rb = [None if r and t and not w and t[2] != UNSICHER and min(r[1], t[1]) - t[0] > .5 * (r[1] - r[0]) else r for r, t, w in zip(rb, fest, echt)]
     # Beginnt nach dem Titel gleich der Rueckblick, deckt der ihn mit ab
-    fest = [None if r and t and t[3].startswith('Titel am Anfang') and r[1] > t[1] else t for r, t in zip(rb, fest)]
+    deckt = [bool(r and t and t[0] <= 5 and r[0] <= t[0] and r[1] > t[1] and r[2] == SICHER and (w or t[3].startswith('Titel am Anfang'))) for r, t, w in zip(rb, fest, echt)]
+    fest = [None if d else t for d, t in zip(deckt, fest)]
+    if sum(deckt) >= 4:  # Folgen dieser Serie ohne Rueckblick: der Vorspann geht bis zum naechsten Schwarz
+        fest = [bis_schwarz(m, t) if t and t[0] <= 5 and not r and not t[3].startswith('Titel') else t for m, t, r in zip(ms, fest, rb)]
     # quote: Anteil der Bilder vom Anfang, die es frueher schon gab (None = nicht zu sagen)
     ab = [(a[0], m.get('angabe', m['dauer'])) + tuple(a[2:]) if a and a[1] >= m['dauer'] - 1 else a for m, a in zip(ms, ab)]
-    return [dict({k: v for k, v in (('Recap', r), ('Intro', t), ('Outro', a)) if v}, quote=q) for r, t, a, q in zip(rb, fest, ab, quoten)]
+    return [dict({k: v for k, v in (('Recap', r), ('Intro', t), ('Outro', a)) if v}, quote=q, deckt=d) for r, t, a, q, d in zip(rb, fest, ab, quoten, deckt)]
 
 
 def ausschnitt(m, von, n):

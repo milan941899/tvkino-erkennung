@@ -142,7 +142,8 @@ def funde_melden(name, da, ms, funde):
             continue
         mitte = sorted(werte.values())[len(werte) // 2]
         weite = 12 if art == 'Outro' else 8
-        fehlt = [f['nr'] for f in da if f['nr'] not in werte]
+        # liegt das Intro ganz im Rueckblick, deckt der es mit ab
+        fehlt = [f['nr'] for f, x in zip(da, funde) if f['nr'] not in werte and not (art == 'Intro' and x.get('deckt'))]
         fremd = ['E%d: %.0f s' % (n, w) for n, w in werte.items() if abs(w - mitte) > weite and sum(abs(w - x) <= weite for x in werte.values()) < 3] if art != 'Recap' else []
         unsicher = [f['nr'] for f, x in zip(da, funde) if art in x and x[art][2] != erkennung.SICHER]
         auffaellig |= bool(unsicher or fremd or (fehlt and art == 'Outro') or (art == 'Intro' and len(da) >= 4 and len(fehlt) > .25 * len(da) and len(werte) > max(2, .15 * len(da))))
