@@ -8,7 +8,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 13                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 14                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -217,6 +217,22 @@ def kuerzen(m, b, rest):
     return m['ab'] + (k - 6 * FPS + (int(hell[-1]) + 1 if len(hell) else 6 * FPS)) / FPS
 
 
+def schwarz_davor(m, t, hoechstens=10):
+    """Nach einer dunklen Szene wird es erst ganz schwarz, die Schrift kommt Sekunden spaeter: schon das Schwarz gehoert zum
+    Abspann. Rueckgabe: Beginn der reinen Schwarzflaeche direkt vor der Schrift, sonst t unveraendert"""
+    if not len(m['werte']):
+        return t
+    dunkel, hell, bunt = m['werte'].T
+    schwarz, schrift = (dunkel > .99) & (hell < .0001), (dunkel > .88) & (bunt < 4) & (hell < .2)
+    k = min(int(round((t - m['ab']) * FPS)), len(dunkel))
+    while k > 0 and not schwarz[k - 1] and schrift[k - 1] and k > (t - m['ab'] - 3) * FPS:
+        k -= 1  # t liegt vielleicht schon ein wenig in der Schrift
+    i = k
+    while i > 0 and schwarz[i - 1] and k - i <= hoechstens * FPS:
+        i -= 1
+    return m['ab'] + i / FPS if FPS <= k - i <= hoechstens * FPS else t
+
+
 def haeufung(werte, breite):
     """Mitte der groessten Gruppe aehnlicher Werte und ihre Groesse"""
     if not werte:
@@ -267,15 +283,15 @@ def abspann(ms):
             kurz = kuerzen(m, b, rest) if stark and n >= 4 else None
             # eine Staffel kann auch zwei Arten von Abspann haben
             if kurz is not None and 6 < r - rest <= 25 and sum(abs(r - x) <= 5 for x in reste) < 4:
-                out.append((kurz, ende, SICHER, 'Schrift auf Schwarz, Beginn wie in der Staffel'))
+                out.append((schwarz_davor(m, kurz), ende, SICHER, 'Schrift auf Schwarz, Beginn wie in der Staffel'))
             elif stark and abs(r - rest) <= 6 or sum(abs(r - x) <= 10 for x in reste) >= 4:
-                out.append((b[0], ende, SICHER, 'Schrift auf Schwarz, in der Staffel gleich'))
+                out.append((schwarz_davor(m, b[0]), ende, SICHER, 'Schrift auf Schwarz, in der Staffel gleich'))
             elif kurz is not None:
-                out.append((kurz, ende, SICHER, 'Schrift auf Schwarz, Beginn wie in der Staffel'))
+                out.append((schwarz_davor(m, kurz), ende, SICHER, 'Schrift auf Schwarz, Beginn wie in der Staffel'))
             elif stark and abs(r - rest) > 25:
-                out.append((b[0], ende, UNSICHER, 'weicht stark von den anderen Folgen ab'))
+                out.append((schwarz_davor(m, b[0]), ende, UNSICHER, 'weicht stark von den anderen Folgen ab'))
             else:
-                out.append((b[0], ende, MITTEL, 'Schrift auf Schwarz'))
+                out.append((schwarz_davor(m, b[0]), ende, MITTEL, 'Schrift auf Schwarz'))
             continue
         if ton is None:
             ton = gleicher_ton(ms, lambda x: (max(0, x['dauer'] - ENDE), x['dauer']), 20)
