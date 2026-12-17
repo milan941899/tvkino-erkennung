@@ -8,7 +8,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 9                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 10                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -493,13 +493,13 @@ def fester_vorspann(ms, intros):
 
 def rueckblick_tafel(m, v, gut, kartei, weg):
     """Schnelle Rueckblicke: vor einer schwarzen Stelle viele bekannte Bilder, danach ploetzlich keine mehr.
-    Rueckgabe (Ende, Anteil davor, Anteil danach, Zahl der bekannten Bilder) oder None"""
+    Rueckgabe ((Ende, Anteil davor, Anteil danach, Zahl der bekannten Bilder, Beginn) oder None, bekannte Bilder)"""
     n = 400 * FPS
     v, gut, b = v[:n], gut[:n].copy(), m['bilder'][:n]
     for s in weg:
         gut[int(s[0] * FPS):int(s[1] * FPS) + 1] = False
     if not kartei or len(v) < n:
-        return None
+        return None, np.zeros(n, bool)
     bekannt = np.zeros(n, bool)
     for w in kartei:
         if len(w):
@@ -514,8 +514,46 @@ def rueckblick_tafel(m, v, gut, kartei, weg):
         davor, nah = bekannt[start:a].sum() / gut[start:a].sum(), bekannt[max(start, a - 25 * FPS):a].mean()
         danach = bekannt[c:c + 50 * FPS].sum() / gut[c:c + 50 * FPS].sum()
         if nah >= .1 and bekannt[start:start + 25 * FPS].any() and (best is None or davor - danach > best[1] - best[2]):
-            best = ((c - 1) / FPS, float(davor), float(danach), int(bekannt[start:a].sum()))
-    return best
+            best = ((c - 1) / FPS, float(davor), float(danach), int(bekannt[start:a].sum()), a)
+    return best, bekannt
+
+
+def texttafel(ms, out, tafeln, bekannte):
+    """Manche Serie beendet jeden Rueckblick mit derselben Texttafel ("The following takes place ..."). Aus den sicheren Folgen
+    gelernt, zeigt sie in jeder Folge das genaue Ende: dort, wo der Text erscheint."""
+    def schrift(b):  # Text auf Schwarz: fast alles gleich dunkel, wenige hellere Stellen
+        grund = np.median(b, 1)
+        heller = b > grund[:, None] + 8
+        return (grund < 24) & (heller.mean(1) > .01) & (heller.mean(1) < .25) & (b.max(1) > 18)
+
+    def norm(b):
+        b = b.astype(np.float32) - b.mean(1, keepdims=True)
+        return b / (np.linalg.norm(b, axis=1, keepdims=True) + 1e-6)
+    muster = []
+    for m, f, t in zip(ms, out, tafeln):
+        if t and f and f[2] == SICHER and abs(f[1] - t[0]) < 1:
+            b = m['bilder'][t[4]:int(t[0] * FPS) + 1].reshape(-1, 336)
+            b = b[schrift(b)]
+            if len(b) >= 2 * FPS:
+                w = norm(b).mean(0)
+                muster.append(w / np.linalg.norm(w))
+    if len(muster) < 3:
+        return out
+    muster = np.array(muster)
+    gleich = (muster @ muster.T > .85).sum(1)
+    bestes = int(np.argmax(gleich))
+    if gleich[bestes] < max(3, .6 * len(muster)):
+        return out
+    vorlage = muster[(muster @ muster[bestes]) > .85].mean(0)
+    vorlage /= np.linalg.norm(vorlage)
+    neu = []
+    for m, f, bek in zip(ms, out, bekannte):
+        b = m['bilder'][:300 * FPS].reshape(-1, 336)
+        strecken = [s for s in laeufe((norm(b) @ vorlage > .88) & schrift(b), 2) if s[0] >= 20 * FPS and s[1] - s[0] >= 1.5 * FPS]
+        if len(strecken) == 1 and (f or bek[15 * FPS:strecken[0][0]].sum() >= 10):
+            f = (0.0, strecken[0][0] / FPS, SICHER, 'endet mit der Texttafel wie in der Staffel')
+        neu.append(f)
+    return neu
 
 
 def tafeln_werten(out, tafeln):
@@ -533,7 +571,7 @@ def tafeln_werten(out, tafeln):
 
 def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=10):
     """Bilder vom Anfang, die schon in frueheren Folgen der Staffel zu sehen waren"""
-    out, kartei, anteile, quoten, tafeln = [], [], [], [], []
+    out, kartei, anteile, quoten, tafeln, bekannte = [], [], [], [], [], []
     for m, z in davor:
         v, gut = merkmale(m['bilder'])
         kartei.append(v[fuer_kartei(gut, (z.get('Intro'), z.get('Outro')))])
@@ -558,13 +596,14 @@ def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=10):
                         '%d %% der Bilder aus früheren Folgen' % round(100 * anteil))
         out.append(fund)
         anteile.append(anteil if fund else 0)
-        tafel = rueckblick_tafel(m, v, gut, kartei[-frueher:], [s for s in (intros[i],) if s])
+        tafel, b = rueckblick_tafel(m, v, gut, kartei[-frueher:], [s for s in (intros[i],) if s])
         tafeln.append(tafel)
+        bekannte.append(b)
         ab15 = slice(15 * FPS, 60 * FPS)
         quoten.append(float(treffer[ab15].sum() / gut[ab15].sum()) if kartei and len(treffer) >= 60 * FPS and gut[ab15].sum() > 20 * FPS else None)
         # Vorspann, Intro und Abspann dieser Folge gehoeren nicht in die Kartei
         kartei.append(v[fuer_kartei(gut, (intros[i], abspaenne[i]))])
-    out = tafeln_werten(out, tafeln)
+    out = texttafel(ms, tafeln_werten(out, tafeln), tafeln, bekannte)
     # Serien schneiden ihre Rueckblicke meist gleich lang: passt die Laenge zu mehreren sicheren, ist es einer
     sicher = [f[1] for f in out if f and f[2] == SICHER]
     return [(f[0], f[1], SICHER, f[3] + ', passt zur Staffel') if f and f[2] == MITTEL and (
