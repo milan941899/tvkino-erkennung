@@ -354,6 +354,19 @@ def alle_starten():
     wecker.set()
 
 
+def regeln_pruefen():
+    """Nach einem Update der Erkennung alle schon gemessenen Staffeln neu vergleichen, ohne neu zu messen"""
+    if lager.wert('regeln', '1') == str(erkennung.REGELN):
+        return
+    if lager.wert('sofort') == '1' or liste_alle() or lager.lies('SELECT 1 FROM zeit WHERE ein_von IS NOT NULL LIMIT 1'):
+        rest = liste_alle()
+        fertig = [[r['serie'], r['staffel']] for r in lager.lies(
+            'SELECT serie, staffel FROM folge GROUP BY serie, staffel HAVING SUM(dauer>0) > 0 ORDER BY sname COLLATE NOCASE, staffel')]
+        lager.setze('alle', json.dumps(fertig + [x for x in rest if x not in fertig]))
+        protokoll.schreib('Erkennung verbessert: %d Staffeln werden neu verglichen' % len(fertig))
+    lager.setze('regeln', erkennung.REGELN)
+
+
 def neuigkeiten():
     """Hoechstens alle 5 Minuten: gibt es in Jellyfin neue Folgen?"""
     if lager.wert('sofort') != '1' or time.time() - lage['geschaut'] < TAKT:
@@ -376,6 +389,7 @@ def naechste():
 
 
 def schleife():
+    regeln_pruefen()
     while True:
         wecker.wait(10)
         wecker.clear()

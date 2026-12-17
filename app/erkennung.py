@@ -6,6 +6,7 @@ import threading
 
 import numpy as np
 
+REGELN = 2                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
 ITEM = 1365 / 11025        # Abstand zweier Werte im Ton-Abdruck in Sekunden
@@ -42,7 +43,9 @@ def messen(pfad, ziel, stopp=None):
         raise ValueError('Datei zu kurz oder nicht lesbar')
     ab = np.ceil(max(0, dauer - ENDE) * FPS) / FPS
     klein, fp = ziel + '.klein', ziel + '.fp'
-    cmd = ['nice', '-n', '15', 'ffmpeg', '-v', 'error', '-nostdin', '-y', '-i', pfad, '-filter_complex',
+    cmd = ['nice', '-n', '15', 'ffmpeg', '-v', 'error', '-nostdin', '-y',
+           '-skip_frame', 'noref',  # Bilder, auf die kein anderes aufbaut, auslassen: halbe Rechenzeit
+           '-i', pfad, '-filter_complex',
            '[0:v:0]fps=%d,split[a][b];[a]scale=24:14:flags=area,format=gray[x];'
            '[b]trim=start=%.2f,setpts=PTS-STARTPTS,scale=256:144:flags=area,format=rgb24[y]' % (FPS, ab),
            '-map', '[x]', '-fps_mode', 'passthrough', '-f', 'rawvideo', klein, '-map', '[y]', '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1']
@@ -106,13 +109,50 @@ def abspann_bild(m):
         return None
     dunkel, hell, bunt = m['werte'].T
     c = (dunkel > .80) & (bunt < 4) & (hell < .2)
-    schrift = c & (hell > .0008)
-    for von, bis in laeufe(c, 14 * FPS):
-        while von < bis and not schrift[von:von + 3 * FPS].any():
-            von += 1
-        if bis - von >= 15 * FPS and schrift[von:bis].mean() > .5:
-            return m['ab'] + von / FPS, m['ab'] + bis / FPS
-    return None
+    def strecken(schrift):
+        out = []
+        for von, bis in laeufe(c, 14 * FPS):
+            while von < bis and not schrift[von:von + 3 * FPS].any():
+                von += 1
+            if bis - von >= 15 * FPS and schrift[von:bis].mean() > .5:
+                out.append((m['ab'] + von / FPS, m['ab'] + bis / FPS))
+        return out
+    gut = strecken(c & (hell > .0008))
+    if gut:
+        return gut[0]
+    # Bei HDR bleibt auch weisse Schrift dunkel: dann zaehlt, dass nicht alles schwarz ist, und die laengste Strecke
+    gut = strecken(c & (dunkel < .995) & (dunkel > .85))
+    return max(gut, key=lambda x: x[1] - x[0]) if gut else None
+
+
+def ende_von(m, bis):
+    """Nach der Schrift kommen oft noch Logos auf Schwarz, die gehoeren dazu. Eine Szene danach nicht."""
+    rest = m['werte'][int((bis - m['ab']) * FPS):, 0]
+    if bis >= m['dauer'] - 20 or (bis > m['dauer'] - 45 and len(rest) and (rest > .8).mean() > .6):
+        return m['dauer']
+    return bis
+
+
+def anderes_format(m, t):
+    """Abspann ueber Bildern: direkt vor der Schrift auf Schwarz laeuft ein Stueck in anderem Bildformat (Balken), das mit
+    einem schwarzen Schnitt beginnt. Rueckgabe: dessen Beginn oder None"""
+    b, k = m['bilder'], int(round(t * FPS))
+    if k > len(b) or k < 600:
+        return None
+    best = None
+    for rand in (b[:, [0, 13]].reshape(len(b), -1), b[:, :, [0, 23]].reshape(len(b), -1)):
+        balken = rand.max(1) < 12
+        if balken[60 * FPS:max(0, k - 300 * FPS)].mean() > .3:
+            continue  # die ganze Folge hat schon Balken
+        i = k
+        while i > 0 and k - i < 300 * FPS and balken[max(0, i - 3):i].any():
+            i -= 1
+        while i < k and not balken[i]:
+            i += 1
+        schwarz = b[i:i + 3 * FPS].reshape(-1, 336).max(1) < 12
+        if k - i >= 20 * FPS and k - i < 300 * FPS and balken[i:k].mean() > .95 and schwarz.any():
+            best = min(best or 1e9, i / FPS)
+    return best
 
 
 def vorziehen(m, t, hoechstens=12):
@@ -151,9 +191,14 @@ def abspann(ms):
     krest, kn = haeufung([x for x in letzte if x], 5)
     ton = None
     out = []
+    reste = [m['dauer'] - b[0] for m, b in zip(ms, bild) if b]
     for i, (m, b) in enumerate(zip(ms, bild)):
+        davor = anderes_format(m, b[0]) if b else None
+        if davor is not None:
+            out.append((davor, m['dauer'], SICHER, 'schwarzer Schnitt, dann anderes Bildformat bis zum Schluss'))
+            continue
         nah = [k for k in m['kapitel'] if b and abs(k - b[0]) <= 3]
-        ende = b[1] if b and b[1] < m['dauer'] - 15 else m['dauer']
+        ende = ende_von(m, b[1]) if b else m['dauer']
         if nah:
             out.append((vorziehen(m, float(nah[0])), ende, SICHER, 'Schrift auf Schwarz, Kapitelmarke passt'))
             continue
@@ -170,7 +215,8 @@ def abspann(ms):
                         'Schrift auf Schwarz schon vor der Kapitelmarke' if schwarz else 'Kapitelmarke, in der Staffel gleich'))
             continue
         if b:
-            if stark and abs(r - rest) <= 6:
+            # eine Staffel kann auch zwei Arten von Abspann haben
+            if stark and abs(r - rest) <= 6 or sum(abs(r - x) <= 6 for x in reste) >= 3:
                 out.append((b[0], ende, SICHER, 'Schrift auf Schwarz, in der Staffel gleich'))
             elif stark and abs(r - rest) > 25:
                 out.append((b[0], ende, UNSICHER, 'weicht stark von den anderen Folgen ab'))

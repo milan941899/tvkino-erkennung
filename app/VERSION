@@ -1,2 +1,2 @@
-8
-Das Protokoll läuft von selbst mit. Unter jeder Folge gibt es „Messdaten speichern“, um Fehler der Erkennung nachzusehen.
+9
+Erkennt jetzt auch Abspann in HDR-Folgen und Abspann über Bildern, misst etwa doppelt so schnell und vergleicht Gemessenes von selbst neu.
