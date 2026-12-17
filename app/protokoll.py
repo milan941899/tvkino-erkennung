@@ -83,7 +83,7 @@ def kopf(version):
 
 
 def urteile():
-    r = lager.lies("SELECT art, sicher, CASE WHEN grund='von dir eingegeben' THEN 'berichtigt' ELSE urteil END u, COUNT(*) n FROM zeit GROUP BY 1, 2, 3")
+    r = lager.lies("SELECT art, sicher, CASE WHEN grund='von dir eingegeben' THEN 'berichtigt' WHEN grund='von Jellyfin übernommen' THEN 'von Jellyfin' ELSE urteil END u, COUNT(*) n FROM zeit GROUP BY 1, 2, 3")
     return 'Bilanz: ' + (', '.join('%s %s %s: %d' % (z['art'], z['sicher'], z['u'] or 'ohne Urteil', z['n']) for z in r) or 'noch nichts')
 
 
@@ -101,6 +101,16 @@ def auffaelliges():
         'Ohne Intro: ' + '; '.join('%s (Staffel %s)' % (s, ', '.join(n)) for s, n in ohne.items())] * bool(ohne) + [
         '%s, Staffel %d: %s' % (x['s'], x['staffel'], x['text']) for x in r if x['s']] + [
         'FEHLER %s S%02dE%02d: %s' % (x['sname'], x['staffel'], x['nr'], x['fehler']) for x in fehler]
+
+
+def vergleich():
+    """Je Staffel eine Zeile, wo Jellyfin und die eigene Erkennung auseinanderliegen"""
+    r = lager.lies("""SELECT (SELECT sname FROM folge f WHERE f.serie=v.serie LIMIT 1) s, staffel, text, anders FROM vergleich v
+                      ORDER BY s COLLATE NOCASE, staffel""")
+    r = [x for x in r if x['s']]
+    anders = [x for x in r if x['anders']]
+    return ['Vergleich mit Jellyfin: %d Staffeln verglichen, %d davon mit Unterschieden' % (len(r), len(anders))] + [
+        '%s, Staffel %d: %s' % (x['s'], x['staffel'], x['text']) for x in anders[:600]]
 
 
 def ende(zeilen=500):

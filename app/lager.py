@@ -30,6 +30,7 @@ def start():
         CREATE TABLE IF NOT EXISTS zeit(id TEXT, art TEXT, von REAL, bis REAL, sicher TEXT, grund TEXT, urteil TEXT DEFAULT '',
             ein_von REAL, ein_bis REAL, vorher TEXT, PRIMARY KEY(id, art));
         CREATE TABLE IF NOT EXISTS ueberblick(serie TEXT, staffel INT, text TEXT, auffaellig INT, PRIMARY KEY(serie, staffel));
+        CREATE TABLE IF NOT EXISTS vergleich(serie TEXT, staffel INT, text TEXT, anders INT, PRIMARY KEY(serie, staffel));
         CREATE TABLE IF NOT EXISTS entfernt(id TEXT, art TEXT, zeiten TEXT, PRIMARY KEY(id, art));
         CREATE TABLE IF NOT EXISTS bisher(id TEXT PRIMARY KEY, zeiten TEXT);''')
         if 'neu' not in [r[1] for r in db.execute('PRAGMA table_info(folge)')]:

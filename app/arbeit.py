@@ -160,6 +160,35 @@ def funde_melden(name, da, ms, funde):
         lager.tu('INSERT OR REPLACE INTO ueberblick VALUES(?,?,?,?)', da[0]['serie'], da[0]['staffel'], ' | '.join(teile), 1 if auffaellig else 2 if ohne_intro else 0)
 
 
+def vergleich_merken(name, da, ms, eigene, jf):
+    """Eine Zeile je Staffel: wo liegen Jellyfin und die eigene Erkennung auseinander?"""
+    if not da:
+        return
+    teile, anders = [], False
+    for art, titel in NAMEN.items():
+        gleich, gruppen = 0, {}
+        for f, m, x, y in zip(da, ms, eigene, jf):
+            a, b = x.get(art), y.get(art)
+            if a and b:
+                beginn, ende = b[0] - a[0], 0 if art == 'Outro' else b[1] - a[1]
+                if max(abs(beginn), abs(ende)) <= 3:
+                    gleich += 1
+                    continue
+                wort, zahl = ('Jellyfin früher', -beginn) if beginn < -3 else ('Jellyfin später', beginn) if beginn > 3 else ('Ende anders', ende)
+                gruppen.setdefault(wort, []).append('E%d %.0f s%s' % (f['nr'], zahl, '' if a[2] == erkennung.SICHER else ' (wir ' + a[2] + ')'))
+            elif a or b:
+                gruppen.setdefault('nur wir' if a else 'nur Jellyfin', []).append('E%d' % f['nr'] + ('' if a else ' ' + spanne(b)))
+        if gleich or gruppen:
+            # Rueckblick und Intro hat Jellyfin oft gar nicht; das allein ist kein Widerspruch
+            anders |= any(k != 'nur wir' for k in gruppen) or (art == 'Outro' and bool(gruppen))
+            teile.append(titel + ': ' + ', '.join(['%d gleich' % gleich] + ['%s bei %d (%s%s)' % (k, len(v), ', '.join(v[:10]), ' …' if len(v) > 10 else '')
+                                                                       for k, v in gruppen.items()]))
+    text = ' | '.join(teile)
+    lager.tu('INSERT OR REPLACE INTO vergleich VALUES(?,?,?,?)', da[0]['serie'], da[0]['staffel'], text, int(anders))
+    if text:
+        protokoll.schreib('%s, Vergleich mit Jellyfin: %s' % (name, text))
+
+
 def pruefe(serie, staffel, selbst=False):
     """Misst, was fehlt, und vergleicht die Staffel. Von selbst gestartet: danach sichere Zeiten eintragen.
     Rueckgabe: ganz durchgelaufen?"""
@@ -254,12 +283,18 @@ def pruefe_staffel(j, serie, staffel, selbst):
     beginn = time.time()
     ms = [erkennung.laden(lager.datei(f['id'])) for f in da]
     alle = erkennung.staffel(ms, vorige(serie, staffel)) if ms else []
+    jf = []
+    for f in da:
+        jetzt = j.zeiten(f['id'])
+        lager.bisher(f['id'], jetzt)
+        jf.append(von_jellyfin(f['id'], jetzt, {z['art']: z for z in lager.lies('SELECT * FROM zeit WHERE id=?', f['id'])}))
+    eigene, alle = alle, erkennung.zweite_meinung(ms, alle, jf)
     for f, m, funde in zip(da, ms, alle):
         lager.zeiten_merken(f['id'], funde)
         lager.tu('UPDATE folge SET dauer=? WHERE id=?', m['angabe'], f['id'])
-        lager.bisher(f['id'], j.zeiten(f['id']))
     protokoll.schreib('%s: %d Folgen verglichen in %.0f s' % (name, len(da), time.time() - beginn))
     funde_melden(name, da, ms, alle)
+    vergleich_merken(name, da, ms, eigene, jf)
     gut = 0
     if selbst or lager.wert('sofort') == '1':
         lage['text'] = name + ': sichere Zeiten werden eingetragen'

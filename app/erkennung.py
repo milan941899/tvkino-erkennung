@@ -8,7 +8,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 14                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 15                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -694,3 +694,33 @@ def staffel(ms, davor=()):
     # quote: Anteil der Bilder vom Anfang, die es frueher schon gab (None = nicht zu sagen)
     ab = [(a[0], m.get('angabe', m['dauer'])) + tuple(a[2:]) if a and a[1] >= m['dauer'] - 1 else a for m, a in zip(ms, ab)]
     return [dict({k: v for k, v in (('Recap', r), ('Intro', t), ('Outro', a)) if v}, quote=q) for r, t, a, q in zip(rb, fest, ab, quoten)]
+
+
+def zweite_meinung(ms, funde, jf):
+    """Jellyfins eigene Funde als zweite Meinung. jf: je Folge {art: (von, bis)}
+    Einig: dann ist die Zeit sicher. Nur Jellyfin: uebernehmen, wenn es zu den sicheren Funden der Staffel passt."""
+    def sicher(art):
+        return [(m, x[art]) for m, x in zip(ms, funde) if art in x and x[art][2] == SICHER]
+    reste = [m['dauer'] - z[0] for m, z in sicher('Outro')]
+    intros, rueck = [z for _, z in sicher('Intro')], [z[1] for _, z in sicher('Recap')]
+    out = []
+    for m, x, j in zip(ms, funde, jf):
+        neu = dict(x)
+        for art, (von, bis) in j.items():
+            wir = x.get(art)
+            if wir:
+                if wir[2] != SICHER and abs(wir[0] - von) <= 3 and (art == 'Outro' or abs(wir[1] - bis) <= 3):
+                    # Musik aus nur einer anderen Folge: Jellyfin vergleicht genauso und irrt sich dann genauso
+                    stufe = MITTEL if wir[3].startswith('nur in einer anderen Folge') else SICHER
+                    neu[art] = (wir[0], wir[1], stufe, wir[3] + ', Jellyfin sagt dasselbe')
+                continue
+            if art == 'Outro':
+                passt = von < m['dauer'] - 10 and sum(abs(m['dauer'] - von - r) <= 6 for r in reste) >= 3
+            elif art == 'Intro':
+                passt = sum(abs((bis - von) - (z[1] - z[0])) <= 3 and abs(von - z[0]) <= 120 for z in intros) >= 3
+            else:
+                passt = von <= 3 and (x.get('quote') or 0) >= .55 and sum(abs(bis - b) <= 12 for b in rueck) >= 2
+            if passt and not any(a in x and min(bis, x[a][1]) - max(von, x[a][0]) > 3 for a in ('Recap', 'Intro', 'Outro')):
+                neu[art] = (von, min(bis, m.get('angabe', m['dauer'])), SICHER, 'nur Jellyfin hat es gefunden, passt zur Staffel')
+        out.append(neu)
+    return out
