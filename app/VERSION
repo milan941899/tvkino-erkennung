@@ -1,2 +1,2 @@
-9
-Erkennt jetzt auch Abspann in HDR-Folgen und Abspann über Bildern, misst etwa doppelt so schnell und vergleicht Gemessenes von selbst neu.
+10
+Intro-Grenzen richten sich jetzt genau nach den Bildern, und der Abspann beginnt beim Schnitt auf Schwarz.

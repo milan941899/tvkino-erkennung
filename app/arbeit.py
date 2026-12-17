@@ -135,8 +135,9 @@ def funde_melden(name, da, ms, funde):
             teile.append(titel + ' nirgends')
             continue
         mitte = sorted(werte.values())[len(werte) // 2]
+        weite = 12 if art == 'Outro' else 8
         fehlt = [f['nr'] for f in da if f['nr'] not in werte]
-        fremd = ['E%d: %.0f s' % (n, w) for n, w in werte.items() if abs(w - mitte) > (12 if art == 'Outro' else 8)] if art != 'Recap' else []
+        fremd = ['E%d: %.0f s' % (n, w) for n, w in werte.items() if abs(w - mitte) > weite and sum(abs(w - x) <= weite for x in werte.values()) < 3] if art != 'Recap' else []
         unsicher = [f['nr'] for f, x in zip(da, funde) if art in x and x[art][2] != erkennung.SICHER]
         teile.append('%s %d/%d, üblich %.0f s%s%s%s%s' % (
             titel, len(werte), len(da), mitte, ' vor Ende' if art == 'Outro' else '',

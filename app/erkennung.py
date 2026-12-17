@@ -6,7 +6,7 @@ import threading
 
 import numpy as np
 
-REGELN = 2                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 3                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
 ITEM = 1365 / 11025        # Abstand zweier Werte im Ton-Abdruck in Sekunden
@@ -112,8 +112,11 @@ def abspann_bild(m):
     def strecken(schrift):
         out = []
         for von, bis in laeufe(c, 14 * FPS):
+            anfang = von
             while von < bis and not schrift[von:von + 3 * FPS].any():
                 von += 1
+            if von - anfang <= 8 * FPS and (dunkel[anfang:von] > .97).all():
+                von = anfang  # der Schnitt auf Schwarz gehoert schon zum Abspann
             if bis - von >= 15 * FPS and schrift[von:bis].mean() > .5:
                 out.append((m['ab'] + von / FPS, m['ab'] + bis / FPS))
         return out
@@ -216,7 +219,7 @@ def abspann(ms):
             continue
         if b:
             # eine Staffel kann auch zwei Arten von Abspann haben
-            if stark and abs(r - rest) <= 6 or sum(abs(r - x) <= 6 for x in reste) >= 3:
+            if stark and abs(r - rest) <= 6 or sum(abs(r - x) <= 10 for x in reste) >= 4:
                 out.append((b[0], ende, SICHER, 'Schrift auf Schwarz, in der Staffel gleich'))
             elif stark and abs(r - rest) > 25:
                 out.append((b[0], ende, UNSICHER, 'weicht stark von den anderen Folgen ab'))
@@ -300,6 +303,47 @@ def intro(ms):
     return out
 
 
+def intro_genau(ms, funde):
+    """Die Musik findet das Intro, die Bilder seine genauen Grenzen: gleiche Bilder in anderen Folgen, sonst der Schnitt auf Schwarz"""
+    werte = [merkmale(m['bilder']) if f else None for m, f in zip(ms, funde)]
+    out = []
+    for i, f in enumerate(funde):
+        if not f:
+            out.append(None)
+            continue
+        von, bis = f[0], f[1]
+        ab, n = max(0, int(von * FPS) - 10 * FPS), int((bis - von + 35) * FPS)
+        v, gut = (x[ab:ab + n] for x in werte[i])
+        best, paare = np.zeros(len(v)), set()
+        for j in sorted((j for j in range(len(ms)) if j != i and funde[j]), key=lambda j: abs(j - i))[:6]:
+            for d in range(-5 * FPS, 5 * FPS + 1):
+                b = ab + int(round((funde[j][0] - von) * FPS)) + d
+                a = max(0, -b)
+                w, gw = (x[b + a:b + len(v)] for x in werte[j])
+                x = np.where(gut[a:a + len(w)] & gw, (v[a:a + len(w)] * w).sum(1), 0)
+                if (x > .93).sum() > 5 * FPS:
+                    paare.add(j)
+                    best[a:a + len(w)] = np.maximum(best[a:a + len(w)], x)
+        schwarz = ms[i]['bilder'][ab:ab + n].reshape(-1, 336).max(1) < 12
+        strecken = laeufe(best > .93, 6 * FPS)
+        lang = max(strecken, key=lambda s: s[1] - s[0]) if strecken else (0, 0)
+        a, b = lang
+        if b - a >= 8 * FPS:
+            while a > 0 and schwarz[a - 1] and lang[0] - a < 3 * FPS:
+                a -= 1
+            neu = (ab + a) / FPS, (ab + b) / FPS
+            if abs(neu[0] - von) <= 10 and abs(neu[1] - bis) <= 20:
+                out.append(neu + (SICHER if len(paare) >= 2 else f[2], f[3] + ', gleiche Bilder in %d' % len(paare)))
+                continue
+        # Titel auf Schwarz: erst beim Schnitt beginnen, nicht schon in der Szene, in der die Musik einsetzt
+        dunkel = (ms[i]['bilder'].reshape(len(ms[i]['bilder']), -1) < 14).mean(1) > .9
+        k, e = int(von * FPS), int(min(von + 8, bis - 3) * FPS)
+        while k < e and not dunkel[k:k + 2 * FPS].all():
+            k += 1
+        out.append((max(von, k / FPS), bis, f[2], f[3]) if k < e else f)
+    return out
+
+
 # ---------------------------------------------------------------- Rueckblick
 def merkmale(bilder):
     v = bilder[:, 2:12].reshape(len(bilder), -1).astype(np.float32)
@@ -343,6 +387,6 @@ def rueckblick(ms, intros, abspaenne, gleich=.955, frueher=10):
 
 def staffel(ms):
     """Alle Folgen einer Staffel in richtiger Reihenfolge -> je Folge {art: (von, bis, sicherheit, grund)}"""
-    ab, inn = abspann(ms), intro(ms)
+    ab, inn = abspann(ms), intro_genau(ms, intro(ms))
     rb = rueckblick(ms, inn, ab)
     return [{k: v for k, v in (('Recap', r), ('Intro', t), ('Outro', a)) if v} for r, t, a in zip(rb, inn, ab)]
