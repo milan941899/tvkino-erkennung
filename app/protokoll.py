@@ -66,8 +66,13 @@ def kopf(version):
     speicher = next((z.split()[1] for z in zeile('/proc/meminfo', '').split('\n') if z.startswith('MemAvailable')), '0')
     return ['Version %s | %s | %s Threads, erlaubt: %s | Last %s | frei %.1f GB RAM | %s' % (
                 version, modell, os.cpu_count(), kerne, zeile('/proc/loadavg')[:14], int(speicher) / 1e6, ff),
-            'Einstellungen: ' + ', '.join('%s=%s' % (k, lager.wert(k, '0')) for k in ('sofort', 'nachts', 'ab', 'bisuhr', 'durch', 'pause'))]
+            'Einstellungen: ' + ', '.join('%s=%s' % (k, lager.wert(k, '0')) for k in ('sofort', 'nachts', 'ab', 'bisuhr', 'durch', 'pause')), urteile()]
 
 
-def ende(zeilen=250):
+def urteile():
+    r = lager.lies("SELECT art, sicher, CASE WHEN grund='von dir eingegeben' THEN 'berichtigt' ELSE urteil END u, COUNT(*) n FROM zeit GROUP BY 1, 2, 3")
+    return 'Bilanz: ' + (', '.join('%s %s %s: %d' % (z['art'], z['sicher'], z['u'] or 'ohne Urteil', z['n']) for z in r) or 'noch nichts')
+
+
+def ende(zeilen=500):
     return (zeile(DATEI + '.alt', '') + '\n' + zeile(DATEI, '')).strip().split('\n')[-zeilen:]

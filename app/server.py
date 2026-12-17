@@ -207,6 +207,8 @@ class Seite(BaseHTTPRequestHandler):
             if d['urteil'] not in ('', 'passt', 'falsch'):
                 raise ValueError
             return {'text': arbeit.urteil(str(d['id']), str(d['art']), d['urteil'], d.get('gleich') is True)}
+        elif pfad == '/api/berichtigen':
+            return {'text': arbeit.berichtigen(str(d['id']), str(d['art']), float(d['von']), float(d['bis']))}
         elif pfad == '/api/eintragen':
             gut, gelassen, fraglich = arbeit.staffel_eintragen(str(d['serie']), int(d['staffel']), d.get('ersetzen') is True)
             return {'fraglich': fraglich, 'text': '%d Zeiten eingetragen' % gut + (', %d unverändert gelassen (schon richtig oder von Hand gesetzt)' % gelassen if gelassen else '')}

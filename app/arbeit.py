@@ -96,6 +96,56 @@ def messuhr(pfad):
     return fertig
 
 
+NAMEN = {'Recap': 'Rückblick', 'Intro': 'Intro', 'Outro': 'Abspann'}
+gemeldet = {}
+
+
+def uhr(s):
+    s = round(s, 1)
+    h, m, r = int(s // 3600), int(s % 3600 // 60), s % 60
+    t = '%04.1f' % r if r % 1 else '%02d' % r
+    return '%d:%02d:%s' % (h, m, t) if h else '%d:%s' % (m, t)
+
+
+def spanne(z):
+    return '%s–%s' % (uhr(z[0]), uhr(z[1]))
+
+
+def funde_melden(name, da, ms, funde):
+    """Schreibt die Ergebnisse ins Protokoll: je Folge, was sich geaendert hat, und fuer die Staffel, was aus der Reihe faellt"""
+    for f, m, fund in zip(da, ms, funde):
+        alt = json.loads((lager.lies('SELECT zeiten FROM bisher WHERE id=?', f['id']) or [{'zeiten': '{}'}])[0]['zeiten'])
+        vorher = {z['art']: json.loads(z['vorher'] or '[]') for z in lager.lies('SELECT * FROM zeit WHERE id=? AND ein_von IS NOT NULL', f['id'])}
+        teile = []
+        for art, titel in NAMEN.items():
+            da_war = vorher.get(art, alt.get(art) or [])
+            if fund.get(art) or da_war:
+                v = fund.get(art)
+                teile.append('%s %s [vorher %s]' % (titel, '%s %s (%s)' % (spanne(v), v[2], v[3]) if v else 'nicht gefunden',
+                                                    ', '.join(spanne(a) for a in da_war) or 'nichts'))
+        text = 'E%02d von %s: %s' % (f['nr'], uhr(m['dauer']), ' | '.join(teile) or 'nichts gefunden')
+        if gemeldet.get(f['id']) != text:
+            gemeldet[f['id']] = text
+            protokoll.schreib('  ' + text)
+    teile = []
+    for art, titel in NAMEN.items():
+        # Vergleichswert: Abspann = Abstand zum Ende, sonst die Laenge
+        werte = {f['nr']: (m['dauer'] - x[art][0] if art == 'Outro' else x[art][1] - x[art][0]) for f, m, x in zip(da, ms, funde) if art in x}
+        if not werte:
+            teile.append(titel + ' nirgends')
+            continue
+        mitte = sorted(werte.values())[len(werte) // 2]
+        fehlt = [f['nr'] for f in da if f['nr'] not in werte]
+        fremd = ['E%d: %.0f s' % (n, w) for n, w in werte.items() if abs(w - mitte) > (12 if art == 'Outro' else 8)] if art != 'Recap' else []
+        unsicher = [f['nr'] for f, x in zip(da, funde) if art in x and x[art][2] != erkennung.SICHER]
+        teile.append('%s %d/%d, üblich %.0f s%s%s%s%s' % (
+            titel, len(werte), len(da), mitte, ' vor Ende' if art == 'Outro' else '',
+            ', fehlt bei ' + ', '.join('E%d' % n for n in fehlt) if fehlt and art != 'Recap' else '',
+            ', nicht sicher bei ' + ', '.join('E%d' % n for n in unsicher) if unsicher else '',
+            ', fällt auf ' + ', '.join(fremd) if fremd else ''))
+    protokoll.schreib('%s, Überblick: %s' % (name, ' | '.join(teile)))
+
+
 def pruefe(serie, staffel, selbst=False):
     """Misst, was fehlt, und vergleicht die Staffel. Von selbst gestartet: danach sichere Zeiten eintragen.
     Rueckgabe: ganz durchgelaufen?"""
@@ -157,11 +207,13 @@ def pruefe_staffel(j, serie, staffel, selbst):
             da.append(f)
     beginn = time.time()
     ms = [erkennung.laden(lager.datei(f['id'])) for f in da]
-    for f, m, funde in zip(da, ms, erkennung.staffel(ms) if ms else []):
+    alle = erkennung.staffel(ms) if ms else []
+    for f, m, funde in zip(da, ms, alle):
         lager.zeiten_merken(f['id'], funde)
         lager.tu('UPDATE folge SET dauer=? WHERE id=?', m['dauer'], f['id'])
         lager.bisher(f['id'], j.zeiten(f['id']))
     protokoll.schreib('%s: %d Folgen verglichen in %.0f s' % (name, len(da), time.time() - beginn))
+    funde_melden(name, da, ms, alle)
     gut = 0
     if selbst:
         lage['text'] = name + ': sichere Zeiten werden eingetragen'
@@ -178,14 +230,14 @@ def pruefe_staffel(j, serie, staffel, selbst):
     return True
 
 
-def eintragen(j, z, vorsichtig=False):
+def eintragen(j, z, vorsichtig=False, zwang=False):
     """Eine Zeit in Jellyfin eintragen. Von Hand gesetzte Zeiten bleiben unangetastet. Verraet das Plugin nicht, wer eine
     vorhandene Zeit gesetzt hat, bleibt sie bei vorsichtig stehen. Rueckgabe: True, False oder 'fraglich'"""
     alt = j.zeiten(z['id']).get(z['art'], [])
     unser = z['ein_von'] is not None and len(alt) == 1 and abs(alt[0][0] - z['ein_von']) < .1 and abs(alt[0][1] - z['ein_bis']) < .1
     if unser and abs(z['von'] - z['ein_von']) < .1 and abs(z['bis'] - z['ein_bis']) < .1:
         return False
-    if alt and not unser:
+    if alt and not unser and not zwang:
         hand = j.von_hand(z['id'])
         if hand is None and vorsichtig:
             return 'fraglich'
@@ -241,12 +293,37 @@ def urteil(nummer, art, wie, gleich):
     if not z:
         return ''
     lager.tu('UPDATE zeit SET urteil=? WHERE id=? AND art=?', wie, nummer, art)
+    melde_urteil(nummer, art, {'passt': 'PASST', 'falsch': 'FALSCH'}.get(wie, 'Urteil zurückgenommen'), z[0])
     if wie == 'falsch' and z[0]['ein_von'] is not None:
         zurueck(z)
         return 'Aus Jellyfin zurückgenommen'
     if wie == 'passt' and gleich:
         return 'Eingetragen' if eintragen(jelly(), z[0], vorsichtig=True) is True else 'Unverändert gelassen: In Jellyfin steht schon eine von Hand gesetzte Zeit'
     return ''
+
+
+def melde_urteil(nummer, art, wie, z, dazu=''):
+    f = lager.lies('SELECT * FROM folge WHERE id=?', nummer)[0]
+    protokoll.schreib('%s: %s S%02dE%02d %s%s%s' % (wie, f['sname'], f['staffel'], f['nr'], NAMEN[art],
+                                                  ' gefunden %s %s (%s)' % (spanne((z['von'], z['bis'])), z['sicher'], z['grund']) if z else ' nicht gefunden', dazu))
+
+
+def berichtigen(nummer, art, von, bis):
+    """Vom Nutzer eingegebene Zeit uebernehmen und gleich eintragen"""
+    f = lager.lies('SELECT * FROM folge WHERE id=?', nummer)
+    if not f or art not in NAMEN:
+        raise Fehler('Diese Folge gibt es nicht')
+    if not 0 <= von < bis or bis - von < 1 or (f[0]['dauer'] and bis > f[0]['dauer'] + 2):
+        raise Fehler('Die Zeiten passen nicht zur Folge')
+    j = jelly()
+    alt = lager.lies('SELECT * FROM zeit WHERE id=? AND art=?', nummer, art)
+    melde_urteil(nummer, art, 'BERICHTIGT', alt[0] if alt else None, ', richtig ist %s' % spanne((von, bis)))
+    if alt:
+        lager.tu("UPDATE zeit SET von=?, bis=?, sicher='sicher', grund='von dir eingegeben', urteil='passt' WHERE id=? AND art=?", von, bis, nummer, art)
+    else:
+        lager.tu("INSERT INTO zeit(id,art,von,bis,sicher,grund,urteil) VALUES(?,?,?,?,'sicher','von dir eingegeben','passt')", nummer, art, von, bis)
+    eintragen(j, lager.lies('SELECT * FROM zeit WHERE id=? AND art=?', nummer, art)[0], zwang=True)
+    return '%s %s eingetragen' % (NAMEN[art], spanne((von, bis)))
 
 
 def darf():

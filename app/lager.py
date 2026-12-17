@@ -90,12 +90,12 @@ def zeiten_merken(nummer, funde):
         for art in ('Recap', 'Intro', 'Outro'):
             f, a = funde.get(art), alt.get(art)
             if f is None:
-                if a and a['ein_von'] is None:
+                if a and a['ein_von'] is None and a['urteil'] != 'passt':
                     db.execute('DELETE FROM zeit WHERE id=? AND art=?', (nummer, art))
                 continue
             gleich = a and abs(a['von'] - f[0]) < 3 and abs(a['bis'] - f[1]) < 3
-            if a and a['urteil'] == 'passt' and not gleich:
-                continue  # vom Nutzer bestaetigt
+            if a and a['urteil'] == 'passt':
+                continue  # vom Nutzer bestaetigt oder berichtigt
             db.execute('INSERT OR REPLACE INTO zeit VALUES(?,?,?,?,?,?,?,?,?,?)', (
                 nummer, art, f[0], f[1], f[2], f[3], a['urteil'] if gleich else '', a['ein_von'] if a else None,
                 a['ein_bis'] if a else None, a['vorher'] if a else None))
