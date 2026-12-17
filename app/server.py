@@ -1,4 +1,5 @@
 """Pruefseite und Schnittstelle, gedacht nur fuer das Heimnetz"""
+import io
 import json
 import os
 import random
@@ -7,6 +8,7 @@ import signal
 import subprocess
 import threading
 import time
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -81,19 +83,44 @@ def bild(nummer, t):
         return h.read()
 
 
+def daten(nummer):
+    """ZIP zum Nachsehen: Messwerte der Staffel, gefundene Zeiten und kleine Bilder vom Anfang und Schluss der Folge"""
+    f = lager.lies('SELECT * FROM folge WHERE id=?', nummer)
+    if not f or not f[0]['dauer']:
+        raise ValueError
+    f = f[0]
+    aus = io.BytesIO()
+    with zipfile.ZipFile(aus, 'w') as z:
+        liste = zeilen('f.serie=? AND f.staffel=?', f['serie'], f['staffel'])
+        z.writestr('zeiten.json', json.dumps({'folge': f['nr'], 'version': update.VERSION, 'folgen': liste}, ensure_ascii=False, indent=1))
+        for x in liste:
+            if os.path.exists(lager.datei(x['id']) + '.npz'):
+                z.write(lager.datei(x['id']) + '.npz', 'E%03d.npz' % x['nr'])
+        with zugleich:
+            for name, ab, takt in (('anfang', 0, 4), ('schluss', max(0, f['dauer'] - 360), 3)):
+                r = subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-ss', '%.2f' % ab, '-t', '%d' % (takt * 120), '-i', f['pfad'], '-frames:v', '1',
+                                    '-vf', 'fps=1/%d,scale=192:-2,tile=10x12' % takt, '-q:v', '4', '-f', 'mjpeg', 'pipe:1'], timeout=180, capture_output=True)
+                if r.stdout:
+                    z.writestr('%s-ab%d-alle%ds.jpg' % (name, ab, takt), r.stdout)
+    name = re.sub(r'[^A-Za-z0-9]+', '-', f['sname']).strip('-')[:40] or 'Serie'
+    return aus.getvalue(), 'messdaten-%s-S%02dE%02d.zip' % (name, f['staffel'], f['nr'])
+
+
 class Seite(BaseHTTPRequestHandler):
     server_version = 'Erkennung'
 
     def log_message(self, *a):
         pass
 
-    def aus(self, code, daten, typ='application/json; charset=utf-8', halten=False):
+    def aus(self, code, daten, typ='application/json; charset=utf-8', halten=False, datei=''):
         if not isinstance(daten, bytes):
             daten = json.dumps(daten).encode()
         self.send_response(code)
         self.send_header('Content-Type', typ)
         self.send_header('Content-Length', str(len(daten)))
         self.send_header('Cache-Control', 'max-age=86400' if halten else 'no-store')
+        if datei:
+            self.send_header('Content-Disposition', 'attachment; filename="%s"' % datei)
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('X-Frame-Options', 'DENY')
         self.end_headers()
@@ -135,12 +162,15 @@ class Seite(BaseHTTPRequestHandler):
                     f['zeiten'] = {a: z for a, z in f['zeiten'].items() if z['urteil'] == '' and z['ein_von'] is None and z['sicher'] != 'sicher'}
                     f['bisher'] = {a: b for a, b in f['bisher'].items() if a in f['zeiten']}
                 self.aus(200, r)
+            elif u.path == '/messdaten' and KENNUNG.match(q.get('id', '')):
+                d, name = daten(q['id'])
+                self.aus(200, d, 'application/zip', datei=name)
             elif u.path == '/bild' and KENNUNG.match(q.get('id', '')):
                 b = bild(q['id'], float(q['t']))
                 self.aus(200, b, 'image/jpeg', True) if b else self.aus(404, {})
             else:
                 self.aus(404, {})
-        except (KeyError, ValueError, OverflowError):
+        except (KeyError, ValueError, OverflowError, subprocess.TimeoutExpired):
             self.aus(400, {'fehler': 'Ungültige Anfrage'})
         except BrokenPipeError:
             pass
