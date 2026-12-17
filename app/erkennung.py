@@ -1,0 +1,302 @@
+"""Messen einer Folge (Bild und Ton) und Suchen nach Rueckblick, Intro und Abspann im Vergleich der Staffel."""
+import json
+import os
+import subprocess
+import threading
+
+import numpy as np
+
+FPS = 2
+ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
+ITEM = 1365 / 11025        # Abstand zweier Werte im Ton-Abdruck in Sekunden
+POP = np.array([bin(i).count('1') for i in range(65536)], dtype=np.uint8)
+SICHER, MITTEL, UNSICHER = 'sicher', 'mittel', 'unsicher'
+prozess = {'p': None, 'datei': '', 'dauer': 0, 'video': '', 'pausiert': 0}
+
+
+def anteil():
+    """Wie viel der laufenden Folge schon gelesen ist (0 bis 1)"""
+    try:
+        return min(1, os.path.getsize(prozess['datei']) / 336 / FPS / prozess['dauer']) if prozess['p'] else 0
+    except (OSError, ZeroDivisionError):
+        return 0
+
+
+class Abbruch(Exception):
+    pass
+
+
+def probe(pfad):
+    out = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration:chapter=start_time:stream=codec_type,codec_name,width,height,pix_fmt,avg_frame_rate',
+                          '-show_chapters', '-of', 'json', pfad], capture_output=True, timeout=120).stdout
+    d = json.loads(out or b'{}')
+    return (float(d.get('format', {}).get('duration') or 0), [float(c['start_time']) for c in d.get('chapters', [])],
+            any(s.get('codec_type') == 'audio' for s in d.get('streams', [])),
+            next((s for s in d.get('streams', []) if s.get('codec_type') == 'video'), {}))
+
+
+def messen(pfad, ziel, stopp=None):
+    """Eine Folge einmal ganz durchlesen. Ergebnis: kleine Bilder, Werte vom Schluss, Ton-Abdruck, Kapitel."""
+    dauer, kapitel, ton, video = probe(pfad)
+    if dauer < 240:
+        raise ValueError('Datei zu kurz oder nicht lesbar')
+    ab = np.ceil(max(0, dauer - ENDE) * FPS) / FPS
+    klein, fp = ziel + '.klein', ziel + '.fp'
+    cmd = ['nice', '-n', '15', 'ffmpeg', '-v', 'error', '-nostdin', '-y', '-i', pfad, '-filter_complex',
+           '[0:v:0]fps=%d,split[a][b];[a]scale=24:14:flags=area,format=gray[x];'
+           '[b]trim=start=%.2f,setpts=PTS-STARTPTS,scale=256:144:flags=area,format=rgb24[y]' % (FPS, ab),
+           '-map', '[x]', '-fps_mode', 'passthrough', '-f', 'rawvideo', klein, '-map', '[y]', '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1']
+    if ton:
+        cmd += ['-map', '0:a:0', '-ac', '2', '-f', 'chromaprint', '-fp_format', 'raw', fp]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    prozess.update(p=p, datei=klein, dauer=dauer, video='%s %sx%s %s %s B/s' % tuple(
+        video.get(k, '?') for k in ('codec_name', 'width', 'height', 'pix_fmt', 'avg_frame_rate')))
+    fehler = []
+    leser = threading.Thread(target=lambda: fehler.append(p.stderr.read()), daemon=True)
+    leser.start()
+    werte, gross = [], 256 * 144 * 3
+    try:
+        while True:
+            roh = p.stdout.read(gross)
+            if len(roh) < gross:
+                break
+            f = np.frombuffer(roh, np.uint8).reshape(144, 256, 3)
+            hoch, tief = f.max(2), f.min(2)
+            werte.append(((hoch < 12).mean(), (hoch > 120).mean(), (hoch - tief)[7:].mean()))
+        code = p.wait()
+        leser.join(5)
+        if stopp and stopp():
+            raise Abbruch()
+        if code or not os.path.exists(klein):
+            raise ValueError('ffmpeg: ' + (fehler[0].decode('utf-8', 'replace').strip()[-200:] if fehler else str(code)))
+        bilder = np.fromfile(klein, np.uint8)
+        bilder = bilder[:len(bilder) // 336 * 336].reshape(-1, 14, 24)
+        abdruck = np.fromfile(fp, '<u4') if ton and os.path.exists(fp) else np.zeros(0, 'u4')
+        np.savez_compressed(ziel + '.tmp.npz', bilder=bilder, werte=np.array(werte, np.float32).reshape(-1, 3),
+                            ab=ab, dauer=dauer, kapitel=np.array(kapitel), ton=abdruck)
+        os.replace(ziel + '.tmp.npz', ziel + '.npz')
+    finally:
+        prozess['p'] = None
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+        for name in (klein, fp, ziel + '.tmp.npz'):
+            if os.path.exists(name):
+                os.remove(name)
+
+
+def laden(ziel):
+    with np.load(ziel + '.npz') as d:
+        return {k: (float(d[k]) if k in ('ab', 'dauer') else d[k]) for k in d.files}
+
+
+# ---------------------------------------------------------------- Abspann
+def laeufe(c, luecke):
+    """Zusammenhaengende Strecken, kurze Luecken werden ueberbrueckt: [(von, bis)]"""
+    idx = np.where(c)[0]
+    if not len(idx):
+        return []
+    teile = np.split(idx, np.where(np.diff(idx) > luecke)[0] + 1)
+    return [(int(t[0]), int(t[-1]) + 1) for t in teile]
+
+
+def abspann_bild(m):
+    """Helle Schrift auf schwarzem Grund. (Beginn, Ende) oder None"""
+    if not len(m['werte']):
+        return None
+    dunkel, hell, bunt = m['werte'].T
+    c = (dunkel > .80) & (bunt < 4) & (hell < .2)
+    schrift = c & (hell > .0008)
+    for von, bis in laeufe(c, 14 * FPS):
+        while von < bis and not schrift[von:von + 3 * FPS].any():
+            von += 1
+        if bis - von >= 15 * FPS and schrift[von:bis].mean() > .5:
+            return m['ab'] + von / FPS, m['ab'] + bis / FPS
+    return None
+
+
+def vorziehen(m, t, hoechstens=12):
+    """Liegt die Kapitelmarke mitten in der Schrift auf Schwarz, bis zum Beginn der Schwarzflaeche zurueckgehen"""
+    if not len(m['werte']):
+        return t
+    dunkel, hell, bunt = m['werte'].T
+    k = int(round((t - m['ab']) * FPS))
+    if not 0 < k < len(dunkel):
+        return t
+    i = k
+    while i > 0 and k - i < hoechstens * FPS and dunkel[i - 1] > .88 and bunt[i - 1] < 4 and hell[i - 1] < .1:
+        i -= 1
+    if k - i < 2 or k - i >= hoechstens * FPS or not (hell[i:k] > .0008).any():
+        return t
+    return m['ab'] + i / FPS
+
+
+def haeufung(werte, breite):
+    """Mitte der groessten Gruppe aehnlicher Werte und ihre Groesse"""
+    if not werte:
+        return None, 0
+    w = np.array(werte)
+    n = [(np.abs(w - x) <= breite).sum() for x in w]
+    best = int(np.argmax(n))
+    return float(np.median(w[np.abs(w - w[best]) <= breite])), int(n[best])
+
+
+def abspann(ms):
+    """Je Folge (Beginn, Ende, Sicherheit, Begruendung) oder None"""
+    bild = [abspann_bild(m) for m in ms]
+    rest, n = haeufung([m['dauer'] - b[0] for m, b in zip(ms, bild) if b], 6)
+    stark = n >= 3 and n >= .5 * sum(1 for b in bild if b)
+    # letzte Kapitelmarke, wenn sie in mehreren Folgen gleich weit vor dem Ende liegt
+    letzte = [m['dauer'] - m['kapitel'][-1] if len(m['kapitel']) > 1 and 15 < m['dauer'] - m['kapitel'][-1] < ENDE else None for m in ms]
+    krest, kn = haeufung([x for x in letzte if x], 5)
+    ton = None
+    out = []
+    for i, (m, b) in enumerate(zip(ms, bild)):
+        nah = [k for k in m['kapitel'] if b and abs(k - b[0]) <= 3]
+        ende = b[1] if b and b[1] < m['dauer'] - 15 else m['dauer']
+        if nah:
+            out.append((vorziehen(m, float(nah[0])), ende, SICHER, 'Schrift auf Schwarz, Kapitelmarke passt'))
+            continue
+        r = m['dauer'] - b[0] if b else 0
+        if stark and (not b or abs(r - rest) > 6):
+            passend = [k for k in m['kapitel'] if abs(m['dauer'] - k - rest) <= 4]
+            if passend:
+                out.append((vorziehen(m, float(passend[0])), m['dauer'], SICHER, 'Kapitelmarke, wie in der Staffel'))
+                continue
+        if kn >= 3 and letzte[i] and abs(letzte[i] - krest) <= 5 and (not b or abs(r - letzte[i]) > 3):
+            t = vorziehen(m, float(m['kapitel'][-1]))
+            schwarz = t < m['kapitel'][-1]
+            out.append((t, m['dauer'], SICHER if schwarz else MITTEL,
+                        'Schrift auf Schwarz schon vor der Kapitelmarke' if schwarz else 'Kapitelmarke, in der Staffel gleich'))
+            continue
+        if b:
+            if stark and abs(r - rest) <= 6:
+                out.append((b[0], ende, SICHER, 'Schrift auf Schwarz, in der Staffel gleich'))
+            elif stark and abs(r - rest) > 25:
+                out.append((b[0], ende, UNSICHER, 'weicht stark von den anderen Folgen ab'))
+            else:
+                out.append((b[0], ende, MITTEL, 'Schrift auf Schwarz'))
+            continue
+        if ton is None:
+            ton = gleicher_ton(ms, lambda x: (max(0, x['dauer'] - ENDE), x['dauer']), 20)
+        t = ton[i]
+        if t and t[1] > m['dauer'] - 60:
+            out.append((t[0], m['dauer'], MITTEL if t[2] >= 2 else UNSICHER, 'gleiche Musik am Schluss'))
+        else:
+            out.append(None)
+    return out
+
+
+# ---------------------------------------------------------------- Intro
+def gemeinsam(a, b, kurz, grenze=8.0):
+    """Laengste gleiche Tonstrecke zweier Abdruecke: (Beginn in a, Laenge) in Sekunden"""
+    breit, mind = int(3 / ITEM), int(kurz / ITEM)
+    best = (0.0, 0.0)
+    for off in range(-len(b) + mind, len(a) - mind):
+        i0 = max(0, off)
+        j0 = i0 - off
+        n = min(len(a) - i0, len(b) - j0)
+        if n < mind:
+            continue
+        x = a[i0:i0 + n] ^ b[j0:j0 + n]
+        s = np.cumsum(np.r_[0, (POP[x & 65535] + POP[x >> 16]).astype(np.int32)])
+        gut = (s[breit:] - s[:-breit]) < grenze * breit
+        if gut.sum() < mind - breit:
+            continue
+        d = np.diff(np.r_[0, gut.astype(np.int8), 0])
+        von, bis = np.where(d == 1)[0], np.where(d == -1)[0]
+        k = int((bis - von).argmax())
+        laenge = (bis[k] - von[k] + breit - 1) * ITEM
+        if laenge > best[1] and laenge >= kurz:
+            best = ((i0 + von[k]) * ITEM, laenge)
+    return best
+
+
+def gleicher_ton(ms, bereich, kurz, nachbarn=4):
+    """Je Folge (Beginn, Ende, Zahl der uebereinstimmenden Folgen) oder None"""
+    stuecke = []
+    for m in ms:
+        von, bis = bereich(m)
+        stuecke.append((von, m['ton'][int(von / ITEM):int(bis / ITEM)].astype(np.uint32)))
+    merk, out = {}, []
+    for i in range(len(ms)):
+        treffer = []
+        for j in sorted((j for j in range(len(ms)) if j != i), key=lambda j: (abs(j - i), j))[:nachbarn]:
+            if len(stuecke[i][1]) < 50 or len(stuecke[j][1]) < 50:
+                continue
+            if (i, j) not in merk:
+                merk[i, j] = gemeinsam(stuecke[i][1], stuecke[j][1], kurz)
+            t, l = merk[i, j]
+            if l:
+                treffer.append((stuecke[i][0] + t, stuecke[i][0] + t + l))
+        mitte, n = haeufung([t[0] for t in treffer], 4)
+        if not n:
+            out.append(None)
+            continue
+        nah = [t for t in treffer if abs(t[0] - mitte) <= 4]
+        out.append((float(np.median([t[0] for t in nah])), float(np.median([t[1] for t in nah])), n))
+    return out
+
+
+def intro(ms):
+    out = []
+    for t in gleicher_ton(ms, lambda m: (0, min(900, m['dauer'] * .4)), 12):
+        if not t or t[1] - t[0] > 170 or (t[0] < 3 and t[1] < 18):  # letzteres ist nur ein Senderlogo
+            out.append(None)
+            continue
+        von, bis, n = t
+        if n >= 2:
+            out.append((von, bis, SICHER, 'gleiche Musik in %d anderen Folgen' % n))
+        elif len(ms) == 2:
+            out.append((von, bis, MITTEL, 'gleiche Musik in der anderen Folge'))
+        else:
+            out.append((von, bis, UNSICHER, 'nur in einer anderen Folge gefunden'))
+    return out
+
+
+# ---------------------------------------------------------------- Rueckblick
+def merkmale(bilder):
+    v = bilder[:, 2:12].reshape(len(bilder), -1).astype(np.float32)
+    v -= v.mean(1, keepdims=True)
+    gut = v.std(1) > 9  # dunkle und leere Bilder sagen nichts aus
+    return v / (np.linalg.norm(v, axis=1, keepdims=True) + 1e-6), gut
+
+
+def rueckblick(ms, intros, abspaenne, gleich=.955, frueher=10):
+    """Bilder vom Anfang, die schon in frueheren Folgen der Staffel zu sehen waren"""
+    out, kartei = [], []
+    for i, m in enumerate(ms):
+        v, gut = merkmale(m['bilder'])
+        grenze = 240
+        if intros[i] and intros[i][2] != UNSICHER and intros[i][0] > 8:
+            grenze = min(grenze, intros[i][0])
+        n = int(grenze * FPS)
+        treffer = np.zeros(min(n, len(v)), bool)
+        for w in kartei[-frueher:]:
+            treffer |= (v[:n] @ w.T).max(1) > gleich
+        treffer &= gut[:n]
+        treffer[:3 * FPS] = False
+        fund = None
+        strecken = laeufe(treffer, 20 * FPS)
+        if strecken and strecken[0][0] <= 25 * FPS:
+            von, bis = strecken[0]
+            anteil = treffer[von:bis].sum() / max(1, gut[von:bis].sum())
+            if bis - von >= 10 * FPS and treffer[von:bis].sum() >= 6 * FPS and anteil >= .3:
+                fund = (0.0, bis / FPS, SICHER if anteil >= .75 and bis - von >= 15 * FPS else MITTEL,
+                        '%d %% der Bilder aus früheren Folgen' % round(100 * anteil))
+        out.append(fund)
+        # Vorspann, Intro und Abspann dieser Folge gehoeren nicht in die Kartei
+        nimm = gut.copy()
+        nimm[:15 * FPS] = False
+        for s in (intros[i], abspaenne[i]):
+            if s:
+                nimm[int(s[0] * FPS):int(s[1] * FPS) + 1] = False
+        kartei.append(v[nimm])
+    return out
+
+
+def staffel(ms):
+    """Alle Folgen einer Staffel in richtiger Reihenfolge -> je Folge {art: (von, bis, sicherheit, grund)}"""
+    ab, inn = abspann(ms), intro(ms)
+    rb = rueckblick(ms, inn, ab)
+    return [{k: v for k, v in (('Recap', r), ('Intro', t), ('Outro', a)) if v} for r, t, a in zip(rb, inn, ab)]

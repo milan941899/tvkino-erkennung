@@ -1,0 +1,349 @@
+"""Arbeitet Staffeln ab: auf Knopfdruck sofort, sonst nachts und nur, wenn niemand schaut"""
+import json
+import os
+import resource
+import signal
+import threading
+import time
+import traceback
+
+import erkennung
+import lager
+import protokoll
+from jellyfin import Fehler, Jellyfin
+
+RUHE, TAKT = 120, int(os.environ.get('TAKT', '300'))
+lage = {'text': 'bereit', 'teil': 0, 'von': 0, 'fehler': '', 'pause': False, 'geschaut': 0}
+auftraege, wecker = [], threading.Event()
+halt = {'an': False}
+
+
+def jelly():
+    adresse, schluessel = lager.wert('adresse', os.environ.get('JELLYFIN', '')), lager.wert('schluessel')
+    if not adresse or not schluessel:
+        raise Fehler('Bitte zuerst den API-Schlüssel eintragen')
+    return Jellyfin(adresse, schluessel)
+
+
+def abgleich():
+    items = jelly().folgen()
+    lager.folgen_abgleich(items)
+    lager.setze('abgleich', int(time.time()))
+
+
+def kennung(pfad):
+    s = os.stat(pfad)
+    return '1|%d|%d' % (s.st_size, int(s.st_mtime))
+
+
+def offen(f):
+    """Muss diese Folge (neu) gemessen werden?"""
+    try:
+        if f['stand'] != kennung(f['pfad']):
+            return True
+        return not f['fehler'] and not os.path.exists(lager.datei(f['id']) + '.npz')
+    except OSError:
+        return False
+
+
+def folgen(serie, staffel):
+    return lager.lies('SELECT * FROM folge WHERE serie=? AND staffel=? ORDER BY nr, id', serie, staffel)
+
+
+def stoert(j):
+    """Schaut gerade jemand, und soll deswegen pausiert werden?"""
+    return lager.wert('durch') != '1' and j.spielt()
+
+
+def wachen(j, ende):
+    """Haelt die Messung an, solange jemand ueber Jellyfin schaut"""
+    still, seit = False, 0
+    while not ende.wait(5 if still else 15):
+        try:
+            schaut = stoert(j)
+        except Fehler:
+            schaut = False
+        p = erkennung.prozess['p']
+        if p and schaut != still and p.poll() is None:
+            p.send_signal(signal.SIGSTOP if schaut else signal.SIGCONT)
+            still = schaut
+            lage['pause'] = schaut
+            protokoll.schreib('Pause, es schaut jemand' if schaut else 'weiter nach %.0f s Pause' % (time.time() - seit))
+            if not schaut:
+                erkennung.prozess['pausiert'] += time.time() - seit
+            seit = time.time()
+        elif not p:
+            still = lage['pause'] = False
+    p = erkennung.prozess['p']
+    if still and p and p.poll() is None:
+        p.send_signal(signal.SIGCONT)
+    lage['pause'] = False
+
+
+def messuhr(pfad):
+    """Nimmt Tempo, Prozessor und Festplatte fuer das Protokoll auf"""
+    lesen = protokoll.lesetempo(pfad)
+    cpu = lambda: sum(resource.getrusage(resource.RUSAGE_CHILDREN)[:2])
+    t, c, d = time.time(), cpu(), protokoll.drossel()
+    erkennung.prozess['pausiert'] = 0
+
+    def fertig():
+        p = erkennung.prozess
+        sek = max(.1, time.time() - t - p['pausiert'])
+        return '%.0f s für %.0f min (%.0fx) | %s | %.1f Mbit/s | %.1f Kerne genutzt, %.0f s gebremst | Platte %.0f MB/s | Last %s' % (
+            sek, p['dauer'] / 60, p['dauer'] / sek, p['video'], os.path.getsize(pfad) * 8e-6 / p['dauer'], (cpu() - c) / sek,
+            protokoll.drossel() - d, lesen, protokoll.zeile('/proc/loadavg')[:4]) + (', %.0f s Pause' % p['pausiert'] if p['pausiert'] else '')
+    return fertig
+
+
+def pruefe(serie, staffel, selbst=False):
+    """Misst, was fehlt, und vergleicht die Staffel. Von selbst gestartet: danach sichere Zeiten eintragen.
+    Rueckgabe: ganz durchgelaufen?"""
+    j, ende = jelly(), threading.Event()
+    if selbst:
+        threading.Thread(target=wachen, args=(j, ende), daemon=True).start()
+    try:
+        return pruefe_staffel(j, serie, staffel, selbst)
+    finally:
+        ende.set()
+
+
+def pruefe_staffel(j, serie, staffel, selbst):
+    liste = folgen(serie, staffel)
+    if not liste:
+        return True
+    name, frisch = '%s, Staffel %d' % (liste[0]['sname'], staffel), set()
+    for n, f in enumerate(liste):
+        while selbst and not halt['an'] and darf() and stoert(j):
+            lage.update(text='wartet, weil gerade jemand schaut', teil=n, von=len(liste))
+            halt_warten(10)
+        if halt['an'] or (selbst and not darf()):
+            return False
+        lage.update(text='%s: Folge %d wird gemessen' % (name, f['nr']), teil=n, von=len(liste))
+        if not os.path.exists(f['pfad']):
+            lager.tu("UPDATE folge SET fehler='Datei im Container nicht zu sehen' WHERE id=?", f['id'])
+            continue
+        if not offen(f):
+            continue
+        if f['neu']:  # vielleicht wird die Datei gerade noch kopiert
+            while not halt['an']:
+                s = os.stat(f['pfad'])
+                rest = RUHE - (time.time() - max(s.st_mtime, s.st_ctime))
+                if not 0 < rest <= RUHE:
+                    break
+                lage['text'] = '%s: Folge %d, wartet bis die Datei fertig kopiert ist' % (name, f['nr'])
+                halt_warten(min(rest, 10))
+            lage['text'] = '%s: Folge %d wird gemessen' % (name, f['nr'])
+        stand = kennung(f['pfad'])
+        wer = '%s S%02dE%02d' % (f['sname'], f['staffel'], f['nr'])
+        try:
+            uhr = messuhr(f['pfad'])
+            erkennung.messen(f['pfad'], lager.datei(f['id']), lambda: halt['an'])
+            lager.tu("UPDATE folge SET stand=?, fehler='' WHERE id=?", stand, f['id'])
+            frisch.add(f['id'])
+            protokoll.schreib(wer + ': ' + uhr())
+        except erkennung.Abbruch:
+            protokoll.schreib(wer + ': angehalten')
+            return False
+        except Exception as e:  # eine kaputte Datei darf die Staffel nicht aufhalten
+            protokoll.schreib('%s: FEHLER %s %s' % (wer, type(e).__name__, str(e)[:300]))
+            lager.tu('UPDATE folge SET fehler=?, stand=? WHERE id=?', str(e)[:200], stand, f['id'])
+    lage.update(text=name + ': Folgen werden verglichen', teil=len(liste), von=len(liste))
+    # doppelte Dateien derselben Folge wuerden sich gegenseitig als Rueckblick erkennen
+    da, nummern = [], set()
+    for f in folgen(serie, staffel):
+        if f['nr'] not in nummern and os.path.exists(lager.datei(f['id']) + '.npz'):
+            nummern.add(f['nr'])
+            da.append(f)
+    beginn = time.time()
+    ms = [erkennung.laden(lager.datei(f['id'])) for f in da]
+    for f, m, funde in zip(da, ms, erkennung.staffel(ms) if ms else []):
+        lager.zeiten_merken(f['id'], funde)
+        lager.tu('UPDATE folge SET dauer=? WHERE id=?', m['dauer'], f['id'])
+        lager.bisher(f['id'], j.zeiten(f['id']))
+    protokoll.schreib('%s: %d Folgen verglichen in %.0f s' % (name, len(da), time.time() - beginn))
+    gut = 0
+    if selbst:
+        lage['text'] = name + ': sichere Zeiten werden eingetragen'
+        for f in da:
+            for z in lager.lies("SELECT * FROM zeit WHERE id=? AND urteil!='falsch' AND (sicher='sicher' OR urteil='passt')", f['id']):
+                if z['ein_von'] is not None:
+                    if abs(z['von'] - z['ein_von']) < 1 and abs(z['bis'] - z['ein_bis']) < 1 and f['id'] not in frisch:
+                        continue
+                    if f['id'] not in frisch and not j.zeiten(z['id']).get(z['art']):
+                        continue  # in Jellyfin geloescht, das soll so bleiben
+                gut += eintragen(j, z, vorsichtig=True) is True
+        protokoll.schreib('%s: %d Zeiten eingetragen' % (name, gut))
+    lager.tu('UPDATE folge SET neu=0 WHERE serie=? AND staffel=?', serie, staffel)
+    return True
+
+
+def eintragen(j, z, vorsichtig=False):
+    """Eine Zeit in Jellyfin eintragen. Von Hand gesetzte Zeiten bleiben unangetastet. Verraet das Plugin nicht, wer eine
+    vorhandene Zeit gesetzt hat, bleibt sie bei vorsichtig stehen. Rueckgabe: True, False oder 'fraglich'"""
+    alt = j.zeiten(z['id']).get(z['art'], [])
+    unser = z['ein_von'] is not None and len(alt) == 1 and abs(alt[0][0] - z['ein_von']) < .1 and abs(alt[0][1] - z['ein_bis']) < .1
+    if unser and abs(z['von'] - z['ein_von']) < .1 and abs(z['bis'] - z['ein_bis']) < .1:
+        return False
+    if alt and not unser:
+        hand = j.von_hand(z['id'])
+        if hand is None and vorsichtig:
+            return 'fraglich'
+        if hand and hand.get(z['art']):
+            return False
+    j.setzen(z['id'], z['art'], z['von'], z['bis'])
+    lager.tu('UPDATE zeit SET ein_von=?, ein_bis=?, vorher=COALESCE(vorher,?) WHERE id=? AND art=?', z['von'], z['bis'],
+             json.dumps([a[:2] for a in alt]), z['id'], z['art'])
+    lager.bisher(z['id'], j.zeiten(z['id']))
+    return True
+
+
+def staffel_eintragen(serie, staffel, ersetzen=False):
+    j, gut, gelassen, fraglich = jelly(), 0, 0, 0
+    if not j.skipper():
+        raise Fehler('Das Plugin Intro Skipper antwortet nicht')
+    for z in lager.lies('''SELECT z.* FROM zeit z JOIN folge f ON f.id=z.id WHERE f.serie=? AND f.staffel=? AND z.urteil!='falsch'
+                           AND (z.sicher!='unsicher' OR z.urteil='passt')''', serie, staffel):
+        r = eintragen(j, z, vorsichtig=not ersetzen)
+        if r == 'fraglich':
+            fraglich += 1
+        elif r:
+            gut += 1
+        else:
+            gelassen += 1
+    return gut, gelassen, fraglich
+
+
+def zuruecknehmen(serie, staffel):
+    return zurueck(lager.lies('SELECT z.* FROM zeit z JOIN folge f ON f.id=z.id WHERE f.serie=? AND f.staffel=? AND z.ein_von IS NOT NULL',
+                              serie, staffel))
+
+
+def zurueck(liste):
+    j, n = jelly(), 0
+    for z in liste:
+        for a in j.zeiten(z['id']).get(z['art'], []):
+            if abs(a[0] - z['ein_von']) < .1 and abs(a[1] - z['ein_bis']) < .1:
+                alt = json.loads(z['vorher'] or '[]')
+                if not alt:
+                    j.entfernen(z['id'], z['art'], a[2])
+                for k, (von, bis) in enumerate(alt):
+                    j.setzen(z['id'], z['art'], von, bis, dazu=k > 0)
+                n += 1
+        lager.tu('UPDATE zeit SET ein_von=NULL, ein_bis=NULL, vorher=NULL WHERE id=? AND art=?', z['id'], z['art'])
+        lager.bisher(z['id'], j.zeiten(z['id']))
+    return n
+
+
+def urteil(nummer, art, wie, gleich):
+    """Passt oder falsch merken. Falsch nimmt Eingetragenes zurueck, passt traegt auf Wunsch gleich ein."""
+    z = lager.lies('SELECT * FROM zeit WHERE id=? AND art=?', nummer, art)
+    if not z:
+        return ''
+    lager.tu('UPDATE zeit SET urteil=? WHERE id=? AND art=?', wie, nummer, art)
+    if wie == 'falsch' and z[0]['ein_von'] is not None:
+        zurueck(z)
+        return 'Aus Jellyfin zurückgenommen'
+    if wie == 'passt' and gleich:
+        return 'Eingetragen' if eintragen(jelly(), z[0], vorsichtig=True) is True else 'Unverändert gelassen: In Jellyfin steht schon eine von Hand gesetzte Zeit'
+    return ''
+
+
+def darf():
+    """Darf jetzt von selbst gerechnet werden?"""
+    if lager.wert('pause') == '1':
+        return False
+    if lager.wert('nachts') != '1':
+        return True
+    std, von, bis = time.localtime().tm_hour, int(lager.wert('ab', '1')), int(lager.wert('bisuhr', '7'))
+    return von <= std < bis if von < bis else std >= von or std < bis
+
+
+def halt_warten(sek):
+    bis = time.time() + sek
+    while time.time() < bis and not halt['an']:
+        time.sleep(.5)
+
+
+def liste_alle():
+    return json.loads(lager.wert('alle', '[]'))
+
+
+def alle_starten():
+    abgleich()
+    lager.setze('alle', json.dumps([[r['serie'], r['staffel']] for r in lager.lies(
+        'SELECT serie, staffel FROM folge GROUP BY serie, staffel ORDER BY sname COLLATE NOCASE, staffel')]))
+    lager.setze('pause', '0')
+    wecker.set()
+
+
+def neuigkeiten():
+    """Hoechstens alle 5 Minuten: gibt es in Jellyfin neue Folgen?"""
+    if lager.wert('sofort') != '1' or time.time() - lage['geschaut'] < TAKT:
+        return
+    lage['geschaut'] = time.time()
+    marke = jelly().marke()
+    if marke != lager.wert('marke') or time.time() - int(lager.wert('abgleich', '0')) > 21600:
+        abgleich()
+        lager.setze('marke', marke)
+
+
+def naechste():
+    """Neue Folgen zuerst, dann der Rest von 'Alle Serien'"""
+    if lager.wert('sofort') == '1':
+        r = lager.lies('SELECT serie, staffel FROM folge WHERE neu=1 ORDER BY sname, staffel LIMIT 1')
+        if r:
+            return r[0]['serie'], r[0]['staffel']
+    r = liste_alle()
+    return tuple(r[0]) if r else None
+
+
+def schleife():
+    while True:
+        wecker.wait(10)
+        wecker.clear()
+        try:
+            while auftraege:
+                halt['an'] = False
+                lage['fehler'] = ''
+                pruefe(*auftraege[0])
+                if auftraege:
+                    auftraege.pop(0)
+            halt['an'] = False
+            while not auftraege and darf():
+                neuigkeiten()
+                s = naechste()
+                if not s:
+                    break
+                lage['fehler'] = ''
+                if not pruefe(*s, selbst=True):
+                    break
+                lager.setze('alle', json.dumps([x for x in liste_alle() if tuple(x) != s]))
+        except Exception as e:
+            if not isinstance(e, Fehler):
+                traceback.print_exc()
+                protokoll.schreib(' / '.join(z.strip() for z in traceback.format_exc().split('\n')[-5:]))
+            else:
+                protokoll.schreib('Jellyfin: %s' % e)
+            lage['fehler'] = str(e) if isinstance(e, Fehler) else 'Unerwarteter Fehler: ' + type(e).__name__
+            if auftraege:
+                auftraege.pop(0)
+            else:  # Jellyfin startet vielleicht gerade neu
+                lage.update(text='versucht es gleich noch einmal', teil=0, von=0)
+                wecker.wait(120)
+        lage.update(text='bereit', teil=0, von=0)
+
+
+def stopp():
+    auftraege.clear()
+    halt['an'] = True
+    if liste_alle() or lager.wert('sofort') == '1':
+        lager.setze('pause', '1')
+    messung_beenden()
+
+
+def messung_beenden():
+    p = erkennung.prozess['p']
+    if p:
+        p.terminate()
+        p.send_signal(signal.SIGCONT)
