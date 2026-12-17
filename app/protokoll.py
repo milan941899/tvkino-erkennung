@@ -1,4 +1,5 @@
 """Protokoll zum Nachsehen, warum etwas langsam ist oder nicht klappt. Der API-Schluessel kommt hier nie hinein."""
+import functools
 import os
 import subprocess
 import threading
@@ -52,6 +53,14 @@ def lesetempo(pfad, menge=48 << 20):
     return n / 1e6 / max(.001, time.time() - t)
 
 
+@functools.lru_cache(1)
+def ffmpeg():
+    try:
+        return subprocess.run(['ffmpeg', '-version'], capture_output=True, timeout=10).stdout.decode().split('\n')[0][:60]
+    except (OSError, subprocess.TimeoutExpired):
+        return 'ffmpeg fehlt'
+
+
 def kopf(version):
     modell = next((z.split(':', 1)[1].strip() for z in zeile('/proc/cpuinfo', '').split('\n') if z.startswith('model name')), '?')
     limit = zeile('/sys/fs/cgroup/cpu.max', '').split()
@@ -59,13 +68,9 @@ def kopf(version):
         kerne = '%.1f' % (int(limit[0]) / int(limit[1]))
     except (IndexError, ValueError):
         kerne = 'kein Limit'
-    try:
-        ff = subprocess.run(['ffmpeg', '-version'], capture_output=True, timeout=10).stdout.decode().split('\n')[0][:60]
-    except (OSError, subprocess.TimeoutExpired):
-        ff = 'ffmpeg fehlt'
     speicher = next((z.split()[1] for z in zeile('/proc/meminfo', '').split('\n') if z.startswith('MemAvailable')), '0')
     return ['Version %s | %s | %s Threads, erlaubt: %s | Last %s | frei %.1f GB RAM | %s' % (
-                version, modell, os.cpu_count(), kerne, zeile('/proc/loadavg')[:14], int(speicher) / 1e6, ff),
+                version, modell, os.cpu_count(), kerne, zeile('/proc/loadavg')[:14], int(speicher) / 1e6, ffmpeg()),
             'Einstellungen: ' + ', '.join('%s=%s' % (k, lager.wert(k, '0')) for k in ('sofort', 'nachts', 'ab', 'bisuhr', 'durch', 'pause')), urteile()]
 
 
