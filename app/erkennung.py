@@ -6,7 +6,7 @@ import threading
 
 import numpy as np
 
-REGELN = 5                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 6                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
 ITEM = 1365 / 11025        # Abstand zweier Werte im Ton-Abdruck in Sekunden
@@ -379,7 +379,9 @@ def intro_genau(ms, funde):
                 out.append(neu + (SICHER if len(paare) >= 2 else f[2], f[3] + ', gleiche Bilder in %d' % len(paare)))
                 continue
         # Titel auf Schwarz: erst beim Schnitt beginnen, nicht schon in der Szene, in der die Musik einsetzt
-        dunkel = (ms[i]['bilder'].reshape(len(ms[i]['bilder']), -1) < 14).mean(1) > .9
+        # Der Titel selbst kann gross und hell sein, darum zaehlt nur der Rand des Bildes
+        b = ms[i]['bilder']
+        dunkel = np.maximum(np.maximum(b[:, :3].max((1, 2)), b[:, 11:].max((1, 2))), np.maximum(b[:, :, :2].max((1, 2)), b[:, :, 22:].max((1, 2)))) < 14
         k, e = int(von * FPS), int(min(von + 8, bis - 3) * FPS)
         while k < e and not dunkel[k:k + 2 * FPS].all():
             k += 1
