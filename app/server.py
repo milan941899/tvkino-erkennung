@@ -25,11 +25,11 @@ wissen = {'zeit': 0, 'version': '', 'skipper': ''}
 
 def stand():
     serien, alle = {}, {tuple(x) for x in arbeit.liste_alle()}
-    for r in lager.lies('''SELECT f.serie, f.sname, f.staffel, COUNT(*) n, SUM(f.dauer>0) fertig, SUM(f.fehler!='') fehler,
+    for r in lager.lies('''SELECT f.serie, f.sname, f.staffel, COUNT(*) n, SUM(f.stand!='' AND f.fehler='') fertig, SUM(f.dauer>0) erg, SUM(f.fehler!='') fehler,
             (SELECT COUNT(*) FROM zeit z JOIN folge g ON g.id=z.id WHERE g.serie=f.serie AND g.staffel=f.staffel AND z.ein_von IS NOT NULL) ein
             FROM folge f GROUP BY f.serie, f.staffel ORDER BY f.sname COLLATE NOCASE, f.staffel'''):
         serien.setdefault(r['serie'], {'id': r['serie'], 'name': r['sname'], 'staffeln': []})['staffeln'].append(
-            {k: r[k] for k in ('staffel', 'n', 'fertig', 'fehler', 'ein')})
+            {k: r[k] for k in ('staffel', 'n', 'fertig', 'erg', 'fehler', 'ein')})
     if lager.wert('schluessel') and time.time() - wissen['zeit'] > 300:
         wissen['zeit'] = time.time()
         try:
@@ -47,7 +47,7 @@ def stand():
 
 
 def zeilen(wo, *a):
-    out = lager.lies('''SELECT f.id, f.sname, f.staffel, f.nr, f.titel, f.dauer, f.fehler, b.zeiten bisher FROM folge f
+    out = lager.lies('''SELECT f.id, f.sname, f.staffel, f.nr, f.titel, f.dauer, f.fehler, f.stand!='' gemessen, b.zeiten bisher FROM folge f
                         LEFT JOIN bisher b ON b.id=f.id WHERE ''' + wo + ' ORDER BY f.sname, f.staffel, f.nr', *a)
     for r in out:
         r['bisher'] = json.loads(r['bisher'] or '{}')
