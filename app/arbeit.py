@@ -130,24 +130,28 @@ def funde_melden(name, da, ms, funde):
         if gemeldet.get(f['id']) != text:
             gemeldet[f['id']] = text
             protokoll.schreib('  ' + text)
-    teile = []
+    teile, auffaellig = [], False
     for art, titel in NAMEN.items():
         # Vergleichswert: Abspann = Abstand zum Ende, sonst die Laenge
         werte = {f['nr']: (m['dauer'] - x[art][0] if art == 'Outro' else x[art][1] - x[art][0]) for f, m, x in zip(da, ms, funde) if art in x}
         if not werte:
             teile.append(titel + ' nirgends')
+            auffaellig |= art == 'Outro' or (art == 'Intro' and len(da) >= 4)
             continue
         mitte = sorted(werte.values())[len(werte) // 2]
         weite = 12 if art == 'Outro' else 8
         fehlt = [f['nr'] for f in da if f['nr'] not in werte]
         fremd = ['E%d: %.0f s' % (n, w) for n, w in werte.items() if abs(w - mitte) > weite and sum(abs(w - x) <= weite for x in werte.values()) < 3] if art != 'Recap' else []
         unsicher = [f['nr'] for f, x in zip(da, funde) if art in x and x[art][2] != erkennung.SICHER]
+        auffaellig |= bool(unsicher or fremd or (fehlt and art == 'Outro') or (art == 'Intro' and len(da) >= 4 and len(fehlt) > .25 * len(da)))
         teile.append('%s %d/%d, üblich %.0f s%s%s%s%s' % (
             titel, len(werte), len(da), mitte, ' vor Ende' if art == 'Outro' else '',
             ', fehlt bei ' + ', '.join('E%d' % n for n in fehlt) if fehlt and art != 'Recap' else '',
             ', nicht sicher bei ' + ', '.join('E%d' % n for n in unsicher) if unsicher else '',
             ', fällt auf ' + ', '.join(fremd) if fremd else ''))
     protokoll.schreib('%s, Überblick: %s' % (name, ' | '.join(teile)))
+    if da:
+        lager.tu('INSERT OR REPLACE INTO ueberblick VALUES(?,?,?,?)', da[0]['serie'], da[0]['staffel'], ' | '.join(teile), int(auffaellig))
 
 
 def pruefe(serie, staffel, selbst=False):

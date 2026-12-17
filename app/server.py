@@ -145,7 +145,8 @@ class Seite(BaseHTTPRequestHandler):
             elif u.path == '/api/protokoll':
                 l = arbeit.lage
                 self.aus(200, {'text': '\n'.join(protokoll.kopf(update.VERSION) + ['Jetzt: %s, %.0f %% einer Folge, %d Staffeln offen' % (
-                    l['text'], sum(arbeit.erkennung.anteile()) * 100, len(arbeit.liste_alle()))] + protokoll.ende())})
+                    l['text'], sum(arbeit.erkennung.anteile()) * 100, len(arbeit.liste_alle()))] + (
+                        protokoll.auffaelliges() if q.get('nur') else protokoll.ende()))})
             elif u.path == '/api/stand':
                 self.aus(200, stand())
             elif u.path == '/api/staffel':

@@ -87,5 +87,16 @@ def urteile():
     return 'Bilanz: ' + (', '.join('%s %s %s: %d' % (z['art'], z['sicher'], z['u'] or 'ohne Urteil', z['n']) for z in r) or 'noch nichts')
 
 
+def auffaelliges():
+    """Alle verglichenen Staffeln in je einer Zeile, nur die mit Luecken oder Ausreissern"""
+    alle = lager.lies('SELECT COUNT(*) n, COALESCE(SUM(auffaellig), 0) a FROM ueberblick')[0]
+    fehler = lager.lies("SELECT sname, staffel, nr, fehler FROM folge WHERE fehler!='' ORDER BY sname, staffel, nr LIMIT 60")
+    r = lager.lies("""SELECT (SELECT sname FROM folge f WHERE f.serie=u.serie LIMIT 1) s, staffel, text FROM ueberblick u WHERE auffaellig=1
+                      ORDER BY s COLLATE NOCASE, staffel LIMIT 400""")
+    return ['%d Staffeln verglichen, %d davon auffällig' % (alle['n'], alle['a'])] + [
+        '%s, Staffel %d: %s' % (x['s'], x['staffel'], x['text']) for x in r if x['s']] + [
+        'FEHLER %s S%02dE%02d: %s' % (x['sname'], x['staffel'], x['nr'], x['fehler']) for x in fehler]
+
+
 def ende(zeilen=500):
     return (zeile(DATEI + '.alt', '') + '\n' + zeile(DATEI, '')).strip().split('\n')[-zeilen:]

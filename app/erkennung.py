@@ -1,13 +1,16 @@
 """Messen einer Folge (Bild und Ton) und Suchen nach Rueckblick, Intro und Abspann im Vergleich der Staffel."""
 import json
+import multiprocessing
 import os
 import subprocess
 import threading
+from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
 REGELN = 6                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
+KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
 ITEM = 1365 / 11025        # Abstand zweier Werte im Ton-Abdruck in Sekunden
 POP = np.array([bin(i).count('1') for i in range(65536)], dtype=np.uint8)
@@ -277,20 +280,30 @@ def gemeinsam(a, b, kurz, grenze=8.0):
     return best
 
 
+def _einer(a):
+    return gemeinsam(*a)
+
+
+def vergleiche(liste):
+    """Viele Tonvergleiche auf alle Kerne verteilen"""
+    if KERNE < 2 or len(liste) < 8:
+        return [gemeinsam(*a) for a in liste]
+    with ProcessPoolExecutor(KERNE, multiprocessing.get_context('spawn'), initializer=os.nice, initargs=(15,)) as p:
+        return list(p.map(_einer, liste, chunksize=2))
+
+
 def gleicher_ton(ms, bereich, kurz, nachbarn=4):
     """Je Folge (Beginn, Ende, Zahl der uebereinstimmenden Folgen) oder None"""
     stuecke = []
     for m in ms:
         von, bis = bereich(m)
         stuecke.append((von, m['ton'][int(von / ITEM):int(bis / ITEM)].astype(np.uint32)))
-    merk, out = {}, []
+    paare = [(i, j) for i in range(len(ms)) for j in sorted((j for j in range(len(ms)) if j != i), key=lambda j: (abs(j - i), j))[:nachbarn]
+             if len(stuecke[i][1]) >= 50 and len(stuecke[j][1]) >= 50]
+    merk, out = dict(zip(paare, vergleiche([(stuecke[i][1], stuecke[j][1], kurz) for i, j in paare]))), []
     for i in range(len(ms)):
         treffer = []
-        for j in sorted((j for j in range(len(ms)) if j != i), key=lambda j: (abs(j - i), j))[:nachbarn]:
-            if len(stuecke[i][1]) < 50 or len(stuecke[j][1]) < 50:
-                continue
-            if (i, j) not in merk:
-                merk[i, j] = gemeinsam(stuecke[i][1], stuecke[j][1], kurz)
+        for j in (j for k, j in paare if k == i):
             t, l = merk[i, j]
             if l:
                 treffer.append((stuecke[i][0] + t, stuecke[i][0] + t + l))
