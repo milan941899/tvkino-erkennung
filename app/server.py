@@ -242,7 +242,7 @@ class Seite(BaseHTTPRequestHandler):
         elif pfad == '/api/stopp':
             arbeit.stopp()
         elif pfad == '/api/urteil':
-            if d['urteil'] not in ('', 'passt', 'falsch'):
+            if d['urteil'] not in ('', 'passt', 'falsch', 'keins'):
                 raise ValueError
             return {'text': arbeit.urteil(str(d['id']), str(d['art']), d['urteil'], d.get('gleich') is True)}
         elif pfad == '/api/berichtigen':

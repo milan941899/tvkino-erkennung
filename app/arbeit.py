@@ -217,7 +217,7 @@ def vorige(serie, staffel):
     for f in folgen(serie, r)[-10:] if r else []:
         if os.path.exists(lager.datei(f['id']) + '.npz'):
             z = {x['art']: (x['von'], x['bis']) for x in lager.lies(
-                "SELECT * FROM zeit WHERE id=? AND urteil!='falsch' AND (sicher='sicher' OR urteil='passt')", f['id'])}
+                "SELECT * FROM zeit WHERE id=? AND urteil NOT IN ('falsch','keins') AND (sicher='sicher' OR urteil='passt')", f['id'])}
             out.append((erkennung.laden(lager.datei(f['id'])), z))
     return out
 
@@ -266,7 +266,7 @@ def pruefe_staffel(j, serie, staffel, selbst):
         bekannt = {f['nr'] for f in da}
         for f, fund in zip(da, alle):
             ueberholt(j, f, name, fund)
-            for z in lager.lies("SELECT * FROM zeit WHERE id=? AND urteil!='falsch' AND (sicher='sicher' OR urteil='passt')", f['id']):
+            for z in lager.lies("SELECT * FROM zeit WHERE id=? AND urteil NOT IN ('falsch','keins') AND (sicher='sicher' OR urteil='passt')", f['id']):
                 if z['ein_von'] is not None:
                     if abs(z['von'] - z['ein_von']) < 1 and abs(z['bis'] - z['ein_bis']) < 1 and f['id'] not in frisch:
                         continue
@@ -303,7 +303,7 @@ def staffel_eintragen(serie, staffel, ersetzen=False):
     j, gut, gelassen, fraglich = jelly(), 0, 0, 0
     if not j.skipper():
         raise Fehler('Das Plugin Intro Skipper antwortet nicht')
-    for z in lager.lies('''SELECT z.* FROM zeit z JOIN folge f ON f.id=z.id WHERE f.serie=? AND f.staffel=? AND z.urteil!='falsch'
+    for z in lager.lies('''SELECT z.* FROM zeit z JOIN folge f ON f.id=z.id WHERE f.serie=? AND f.staffel=? AND z.urteil NOT IN ('falsch','keins')
                            AND (z.sicher!='unsicher' OR z.urteil='passt')''', serie, staffel):
         r = eintragen(j, z, vorsichtig=not ersetzen)
         if r == 'fraglich':
@@ -340,7 +340,7 @@ def aufraeumen(j, f, name, quote, erste):
     intro = z.get('Intro')
     if 'Recap' in z:
         return
-    gut = intro and intro['sicher'] == 'sicher' and intro['urteil'] != 'falsch'
+    gut = intro and intro['sicher'] == 'sicher' and intro['urteil'] not in ('falsch', 'keins')
     neu = erste or (quote is not None and quote < .08)
     falsch = [a for a in j.zeiten(f['id']).get('Recap', []) if neu or (gut and a[0] < intro['von'] and a[1] > intro['bis'])]
     hand = j.von_hand(f['id']) if falsch else None
@@ -387,7 +387,18 @@ def urteil(nummer, art, wie, gleich):
     if not z:
         return ''
     lager.tu('UPDATE zeit SET urteil=? WHERE id=? AND art=?', wie, nummer, art)
-    melde_urteil(nummer, art, {'passt': 'PASST', 'falsch': 'FALSCH'}.get(wie, 'Urteil zurückgenommen'), z[0])
+    melde_urteil(nummer, art, {'passt': 'PASST', 'falsch': 'FALSCH', 'keins': 'GIBT ES NICHT'}.get(wie, 'Urteil zurückgenommen'), z[0])
+    if wie == 'keins':
+        j = jelly()
+        alt = j.zeiten(nummer).get(art, [])
+        vorher = json.loads(z[0]['vorher'] or '[]') if z[0]['ein_von'] is not None else [a[:2] for a in alt]
+        if vorher:
+            lager.tu('INSERT OR REPLACE INTO entfernt VALUES(?,?,?)', nummer, art, json.dumps(vorher))
+        for a in alt:
+            j.entfernen(nummer, art, a[2])
+        lager.tu('UPDATE zeit SET ein_von=NULL, ein_bis=NULL, vorher=NULL WHERE id=? AND art=?', nummer, art)
+        lager.bisher(nummer, j.zeiten(nummer))
+        return 'Gemerkt: kein %s in dieser Folge' % NAMEN[art]
     if wie == 'falsch' and z[0]['ein_von'] is not None:
         zurueck(z)
         return 'Aus Jellyfin zurückgenommen'

@@ -8,7 +8,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 11                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 12                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -285,6 +285,12 @@ def abspann(ms):
             out.append((t[0], m['dauer'], SICHER if passt else MITTEL if t[2] >= 2 else UNSICHER, 'gleiche Musik am Schluss'))
         else:
             out.append(None)
+    # Ohne Schrift auf Schwarz (z. B. Zeichentrick): liegt der Beginn in der Staffel immer gleich weit vor dem Ende, passt er
+    halb = [m['dauer'] - a[0] for m, a in zip(ms, out) if a and a[2] == MITTEL]
+    mitte, n = haeufung(halb, 5)
+    if n >= 4 and n >= .6 * len(ms):
+        out = [(a[0], a[1], SICHER, a[3] + ', immer %.0f s vor dem Ende' % mitte) if a and a[2] == MITTEL and
+               abs(m['dauer'] - a[0] - mitte) <= 5 else a for m, a in zip(ms, out)]
     return out
 
 
@@ -646,6 +652,8 @@ def staffel(ms, davor=()):
     rb, quoten = rueckblick(ms, fest, ab, davor)
     # Was in jeder Folge gleich am Anfang steht, ist kein Rueckblick
     rb = [None if r and t and t is not alt and r[1] <= t[1] + 8 else r for r, t, alt in zip(rb, fest, inn)]
+    # Ein Vorspann gleich am Beginn sieht wie ein Rueckblick aus, weil es ihn in jeder Folge gibt
+    rb = [None if r and t and t[2] != UNSICHER and min(r[1], t[1]) - t[0] > .5 * (r[1] - r[0]) else r for r, t in zip(rb, fest)]
     # quote: Anteil der Bilder vom Anfang, die es frueher schon gab (None = nicht zu sagen)
     ab = [(a[0], m.get('angabe', m['dauer'])) + tuple(a[2:]) if a and a[1] >= m['dauer'] - 1 else a for m, a in zip(ms, ab)]
     return [dict({k: v for k, v in (('Recap', r), ('Intro', t), ('Outro', a)) if v}, quote=q) for r, t, a, q in zip(rb, fest, ab, quoten)]
