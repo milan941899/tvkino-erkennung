@@ -8,7 +8,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 10                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 11                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -149,6 +149,7 @@ def abspann_bild(m):
         return out
     gut = strecken(c & (hell > .0008))
     if gut:
+        m['strecken'] = gut
         return gut[0]
     # Bei HDR bleibt auch weisse Schrift dunkel: dann zaehlt, dass nicht alles schwarz ist, und die laengste Strecke
     gut = strecken(c & (dunkel < .995) & (dunkel > .85))
@@ -231,6 +232,9 @@ def abspann(ms):
     bild = [abspann_bild(m) for m in ms]
     rest, n = haeufung([m['dauer'] - b[0] for m, b in zip(ms, bild) if b], 6)
     stark = n >= 3 and n >= .5 * sum(1 for b in bild if b)
+    if stark:  # eine dunkle Szene kurz vorher kann auch wie Schrift auf Schwarz aussehen: die Strecke nehmen, die zur Staffel passt
+        bild = [next((s for s in m.get('strecken', []) if abs(m['dauer'] - s[0] - rest) <= 6), b)
+                if b and m['dauer'] - b[0] - rest > 12 else b for m, b in zip(ms, bild)]
     # letzte Kapitelmarke, wenn sie in mehreren Folgen gleich weit vor dem Ende liegt
     letzte = [m['dauer'] - m['kapitel'][-1] if len(m['kapitel']) > 1 and 15 < m['dauer'] - m['kapitel'][-1] < ENDE else None for m in ms]
     krest, kn = haeufung([x for x in letzte if x], 5)
@@ -434,13 +438,28 @@ def intro_genau(ms, funde):
             k += 1
         von = max(von, k / FPS) if k < e else von
         z = int(bis * FPS)
+        grund = f[3]
         if dunkel[int(von * FPS):z].mean() > .7:  # reine Titeltafel: bis genau zur naechsten Szene
             while z > 0 and not dunkel[z - 1] and bis * FPS - z < 4 * FPS:
                 z -= 1
             while z < len(dunkel) and dunkel[z] and z - bis * FPS < 5 * FPS:
                 z += 1
-            bis = z / FPS
-        out.append((von, bis, f[2], f[3]))
+            bis, grund = z / FPS, grund + ', Titeltafel'
+        out.append((von, bis, f[2], grund))
+    return out
+
+
+def intro_pruefen(ms, funde):
+    """Gleiche Musik allein reicht nicht: kurze Stuecke kommen auch mitten in der Handlung immer wieder vor"""
+    quote = sum(1 for f in funde if f and f[2] == SICHER) / len(ms)
+    out = []
+    for f in funde:
+        if f and 'Bilder in' not in f[3] and 'Titeltafel' not in f[3]:
+            if f[1] - f[0] < 20:
+                f = None
+            elif f[2] == SICHER and quote < .4 and len(ms) >= 4:
+                f = (f[0], f[1], UNSICHER, f[3] + ', aber andere Bilder')
+        out.append(f)
     return out
 
 
@@ -614,12 +633,15 @@ def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=10):
 def staffel(ms, davor=()):
     """Alle Folgen einer Staffel in richtiger Reihenfolge -> je Folge {art: (von, bis, sicherheit, grund)}
     davor: die letzten Folgen der vorigen Staffel als [(messung, {art: (von, bis)})], nur als Hilfe"""
-    ab, inn = abspann(ms), intro_nachsuchen(ms, intro(ms), davor)
+    ab = abspann(ms)
+    erst = intro_pruefen(ms, intro_genau(ms, intro(ms)))  # nur belegte Intros taugen als Vorlage
+    inn = intro_nachsuchen(ms, erst, davor)
     reste = [m['dauer'] - z['Outro'][0] for m, z in davor if 'Outro' in z]
     ab = [(a[0], a[1], SICHER, a[3] + ', wie in der vorigen Staffel') if a and a[2] == MITTEL and
           sum(abs(m['dauer'] - a[0] - x) <= 10 for x in reste) >= 2 else a for m, a in zip(ms, ab)]
     hilfe = [(m, z['Intro'] + (SICHER, '')) for m, z in davor if 'Intro' in z][-4:]
-    inn = intro_genau(ms + [m for m, _ in hilfe], inn + [f for _, f in hilfe])[:len(ms)]
+    genau = intro_genau(ms + [m for m, _ in hilfe], inn + [f for _, f in hilfe])[:len(ms)]
+    inn = intro_pruefen(ms, [f if f is a else g for f, a, g in zip(inn, erst, genau)])
     fest = fester_vorspann(ms, inn)
     rb, quoten = rueckblick(ms, fest, ab, davor)
     # Was in jeder Folge gleich am Anfang steht, ist kein Rueckblick

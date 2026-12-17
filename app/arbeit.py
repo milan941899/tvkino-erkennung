@@ -318,7 +318,7 @@ def staffel_eintragen(serie, staffel, ersetzen=False):
 def ueberholt(j, f, name, fund):
     """Frueher Eingetragenes herausnehmen, das die verbesserte Erkennung nicht mehr findet"""
     for z in lager.lies("SELECT * FROM zeit WHERE id=? AND ein_von IS NOT NULL AND urteil!='passt'", f['id']):
-        if z['art'] in fund:
+        if z['art'] in fund and fund[z['art']][2] != 'unsicher':
             continue
         for a in j.zeiten(f['id']).get(z['art'], []):
             if abs(a[0] - z['ein_von']) < .1 and abs(a[1] - z['ein_bis']) < .1:
@@ -326,7 +326,10 @@ def ueberholt(j, f, name, fund):
                 protokoll.schreib('%s E%02d: %s %s wieder herausgenommen' % (name, f['nr'], NAMEN[z['art']], spanne(a)))
         if json.loads(z['vorher'] or '[]'):
             lager.tu('INSERT OR REPLACE INTO entfernt VALUES(?,?,?)', f['id'], z['art'], z['vorher'])
-        lager.tu('DELETE FROM zeit WHERE id=? AND art=?', f['id'], z['art'])
+        if z['art'] in fund:
+            lager.tu('UPDATE zeit SET ein_von=NULL, ein_bis=NULL, vorher=NULL WHERE id=? AND art=?', f['id'], z['art'])
+        else:
+            lager.tu('DELETE FROM zeit WHERE id=? AND art=?', f['id'], z['art'])
         lager.bisher(f['id'], j.zeiten(f['id']))
 
 

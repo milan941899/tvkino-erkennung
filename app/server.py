@@ -43,7 +43,7 @@ def stand():
             'schluessel': bool(lager.wert('schluessel')), 'adresse': lager.wert('adresse', os.environ.get('JELLYFIN', '')),
             'version': wissen['version'], 'skipper': wissen['skipper'], 'lage': dict(arbeit.lage, wartend=len(arbeit.auftraege), folge=sum(arbeit.erkennung.anteile()), folgen=arbeit.erkennung.anteile()),
             'alle': len(alle), 'alleoffen': sum(1 for r in lager.lies("SELECT serie, staffel FROM folge WHERE stand=''") if (r['serie'], r['staffel']) in alle),
-            'pause': lager.wert('pause') == '1', 'sofort': lager.wert('sofort') == '1', 'durch': lager.wert('durch') == '1', 'anschauen': lager.lies('SELECT COUNT(*) n FROM zeit WHERE ' + ANSCHAUEN)[0]['n'],
+            'pause': lager.wert('pause') == '1', 'sofort': lager.wert('sofort') == '1', 'durch': lager.wert('durch') == '1', 'anschauen': {r['art']: r['n'] for r in lager.lies('SELECT art, COUNT(*) n FROM zeit WHERE ' + ANSCHAUEN + ' GROUP BY art')},
             'nachts': lager.wert('nachts') == '1', 'ab': lager.wert('ab', '1'),
             'bisuhr': lager.wert('bisuhr', '7'), 'serien': list(serien.values())}
 
@@ -156,12 +156,17 @@ class Seite(BaseHTTPRequestHandler):
                 wahl = random.sample(alle, min(10, len(alle)))
                 self.aus(200, zeilen('f.id IN (%s)' % ','.join('?' * len(wahl)), *wahl) if wahl else [])
             elif u.path == '/api/anschauen':
-                wahl = [r['id'] for r in lager.lies('SELECT DISTINCT z.id FROM zeit z JOIN folge f ON f.id=z.id WHERE ' + ANSCHAUEN +
-                                                    ' ORDER BY f.sname, f.staffel, f.nr LIMIT 20')]
-                r = zeilen('f.id IN (%s)' % ','.join('?' * len(wahl)), *wahl) if wahl else []
-                for f in r:
-                    f['zeiten'] = {a: z for a, z in f['zeiten'].items() if z['urteil'] == '' and z['ein_von'] is None and z['sicher'] != 'sicher'}
-                    f['bisher'] = {a: b for a, b in f['bisher'].items() if a in f['zeiten']}
+                art = q.get('art', '')
+                if 'serie' not in q:
+                    r = lager.lies('SELECT f.serie, MAX(f.sname) name, COUNT(*) n FROM zeit z JOIN folge f ON f.id=z.id WHERE ' + ANSCHAUEN +
+                                   ' AND z.art=? GROUP BY f.serie ORDER BY name COLLATE NOCASE', art)
+                else:
+                    wahl = [r['id'] for r in lager.lies('SELECT z.id FROM zeit z JOIN folge f ON f.id=z.id WHERE ' + ANSCHAUEN +
+                                                        ' AND z.art=? AND f.serie=? ORDER BY f.staffel, f.nr LIMIT 100', art, q['serie'])]
+                    r = zeilen('f.id IN (%s)' % ','.join('?' * len(wahl)), *wahl) if wahl else []
+                    for f in r:
+                        f['zeiten'] = {art: f['zeiten'][art]}
+                        f['bisher'] = {a: b for a, b in f['bisher'].items() if a == art}
                 self.aus(200, r)
             elif u.path == '/messdaten' and KENNUNG.match(q.get('id', '')):
                 d, name = daten(q['id'])
