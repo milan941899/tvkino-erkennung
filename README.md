@@ -15,4 +15,4 @@ Im Unraid-Terminal, der Jellyfin-Container muss `jellyfin` heißen:
 mkdir -p /mnt/user/appdata/tvkino-erkennung && curl -fsSL https://codeload.github.com/milan941899/tvkino-erkennung/tar.gz/refs/heads/main | tar xz --strip-components=1 -C /mnt/user/appdata/tvkino-erkennung && bash /mnt/user/appdata/tvkino-erkennung/install.sh
 ```
 
-Danach auf der Seite den API-Schlüssel aus Jellyfin eintragen. Spätere Updates gehen dort über „Aktualisieren“.
+Danach auf der Seite den API-Schlüssel aus Jellyfin eintragen. Spätere Updates gehen im Docker-Tab von Unraid oder auf der Seite über „Aktualisieren“.
