@@ -2,6 +2,7 @@
 import json
 import os
 import signal
+import subprocess
 import threading
 import time
 import traceback
@@ -251,6 +252,19 @@ def vorige(serie, staffel):
     return out
 
 
+def kapitel(f):
+    """Namen der Kapitel, einmal je Datei gelesen"""
+    alt = lager.lies('SELECT * FROM kapitel WHERE id=?', f['id'])
+    if alt and alt[0]['stand'] == f['stand']:
+        return json.loads(alt[0]['namen'])
+    try:
+        namen = erkennung.kapitelnamen(f['pfad'])
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        return []  # beim naechsten Vergleich noch einmal
+    lager.tu('INSERT OR REPLACE INTO kapitel VALUES(?,?,?)', f['id'], f['stand'], json.dumps(namen))
+    return namen
+
+
 def pruefe_staffel(j, serie, staffel, selbst):
     liste = folgen(serie, staffel)
     if not liste:
@@ -282,6 +296,8 @@ def pruefe_staffel(j, serie, staffel, selbst):
             da.append(f)
     beginn = time.time()
     ms = [erkennung.laden(lager.datei(f['id'])) for f in da]
+    for f, m in zip(da, ms):
+        m['namen'] = kapitel(f)
     alle = erkennung.staffel(ms, vorige(serie, staffel)) if ms else []
     jf = []
     for f in da:

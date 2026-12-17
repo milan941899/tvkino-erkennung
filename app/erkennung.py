@@ -2,13 +2,14 @@
 import json
 import multiprocessing
 import os
+import re
 import subprocess
 import threading
 from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 15                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 16                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -150,10 +151,37 @@ def abspann_bild(m):
     gut = strecken(c & (hell > .0008))
     if gut:
         m['strecken'] = gut
-        return gut[0]
+        # Kurze Schrift, dann noch Bonusmaterial, dann der lange Abspann bis zum Schluss: erst der zaehlt, sonst fiele das dazwischen weg
+        a, z = gut[0], gut[-1]
+        if z[0] - a[1] >= 20 and z[1] - z[0] > 1.5 * (a[1] - a[0]) and ende_von(m, z[1]) == m['dauer']:
+            m['bonus'] = True
+            return z
+        return a
     # Bei HDR bleibt auch weisse Schrift dunkel: dann zaehlt, dass nicht alles schwarz ist, und die laengste Strecke
     gut = strecken(c & (dunkel < .995) & (dunkel > .85))
-    return max(gut, key=lambda x: x[1] - x[0]) if gut else None
+    return max(gut, key=lambda x: x[1] - x[0]) if gut else grau(m)
+
+
+def grau(m):
+    """Manche Dateien haben kein echtes Schwarz, sondern Dunkelgrau: Schrift auf einer ruhigen, gleichmaessig dunklen Flaeche
+    am Schluss. (Beginn, Ende) oder None"""
+    ab = int(round(m['ab'] * FPS))
+    n = min(len(m['werte']), len(m['bilder']) - ab)
+    if n < 20 * FPS:
+        return None
+    g = m['bilder'][ab:ab + n].reshape(n, -1).astype(np.int16)
+    _, hell, bunt = m['werte'][:n].T
+    grund = np.median(g, 1)
+    ruhig = (np.abs(g - grund[:, None]) <= 3).mean(1) > .6
+    c = ruhig & (grund >= 8) & (grund <= 45) & (hell < .2) & (bunt < 8)
+    for von, bis in laeufe(c, 5 * FPS):
+        teil = slice(von, bis)
+        mitte = np.median(grund[teil][c[teil]])
+        if bis - von >= 20 * FPS and c[teil].mean() > .85 and (np.abs(grund[teil][c[teil]] - mitte) <= 2).mean() > .9 and (
+                hell[teil] > .0008).mean() > .5 and ende_von(m, m['ab'] + bis / FPS) == m['dauer']:
+            m['grau'] = True
+            return m['ab'] + von / FPS, m['ab'] + bis / FPS
+    return None
 
 
 def ende_von(m, bis):
@@ -233,6 +261,68 @@ def schwarz_davor(m, t, hoechstens=10):
     return m['ab'] + i / FPS if FPS <= k - i <= hoechstens * FPS else t
 
 
+def schwarz_vor_musik(m, t, hoechstens=20):
+    """Die Abspannmusik setzt oft erst nach dem Schnitt auf Schwarz ein: bis zu dessen Beginn zurueckgehen"""
+    if not len(m['werte']):
+        return t
+    dunkel, hell, bunt = m['werte'].T
+    dunkelheit = (dunkel > .95) & (bunt < 4) & (hell < .2)
+    k = int(round((t - m['ab']) * FPS))
+    k = next((x for x in range(min(k + 2, len(dunkel)), max(0, k - 3), -1) if dunkelheit[x - 1]), 0)
+    i = k
+    while i > 0 and dunkelheit[i - 1] and k - i <= hoechstens * FPS:
+        i -= 1
+    return m['ab'] + i / FPS if FPS <= k - i <= hoechstens * FPS else t
+
+
+NAMEN = {  # so heissen Kapitel, die jemand von Hand benannt hat
+    'Outro': re.compile(r'^[\W\d_]*(the\s+)?((end|ending|closing|final)\s+(credits?|titles?)|credits?)(\s+(start|roll|theme|song))?\W*$|'
+                        r'^[\W\d_]*(outro|ending|abspann|ed\s*\d*|cast\s+list)\W*$', re.I),
+    'Intro': re.compile(r'^[\W\d_]*(intro|introduction|vorspann|op\s*\d*|opening(\s+(credits?|titles?|theme|song|sequence))?|'
+                        r'(main\s+)?title\s+(sequence|theme|song)|main\s+titles?)\W*$', re.I),
+    'Recap': re.compile(r'^[\W\d_]*(recap|previously(\s+on\b.*)?|r(ü|ue)ckblick|was\s+bisher\s+geschah.*)\W*$', re.I)}
+
+
+def kapitelnamen(pfad):
+    """[(Beginn, Ende, Name)] der benannten Kapitel"""
+    out = subprocess.run(['ffprobe', '-v', 'error', '-show_chapters', '-of', 'json', pfad], capture_output=True, timeout=60).stdout
+    return [(float(c['start_time']), float(c['end_time']), c['tags']['title'].strip()) for c in json.loads(out or b'{}').get('chapters', [])
+            if (c.get('tags') or {}).get('title')]
+
+
+def benannt(ms, art, fertig):
+    """Was Kapitelnamen verraten, mit den eigenen Funden (fertig) abgeglichen"""
+    kap = []
+    for m in ms:
+        treffer = [(v, b) for v, b, n in m.get('namen', []) if NAMEN[art].match(n) and not (art == 'Outro' and n.lower().startswith('opening'))]
+        if art == 'Outro':
+            treffer = [(v, m['dauer'] if b > m['dauer'] - 5 else b) for v, b in treffer if v > m['dauer'] / 2 and 8 < m['dauer'] - v < ENDE]
+        else:
+            treffer = [x for x in treffer if 8 <= x[1] - x[0] <= (170 if art == 'Intro' else 300) and x[0] < m['dauer'] * .5 and (art == 'Intro' or x[0] < 5)]
+        kap.append(treffer[-1 if art == 'Outro' else 0] if treffer else None)
+    out = []
+    for m, f, k in zip(ms, fertig, kap):
+        if not k:
+            out.append(f)
+            continue
+        von, bis = k
+        if art == 'Outro':
+            von = schwarz_davor(m, vorziehen(m, von))
+            # eigene sichere Zeit bleibt, ausser der Abspann beginnt laut Kapitel schon frueher, etwa ueber Bildern
+            if f and f[2] == SICHER and not 3 < f[0] - von < 150:
+                out.append(f)
+            else:
+                out.append((von, bis, SICHER, 'Kapitel heißt so'))
+            continue
+        if f and f[2] == SICHER:
+            out.append(f)
+            continue
+        oft = sum(1 for x in kap if x and abs((x[1] - x[0]) - (bis - von)) <= (5 if art == 'Intro' else 60)) >= 3
+        einig = f and abs(f[0] - von) <= 5 and abs(f[1] - bis) <= 5
+        out.append((von, bis, SICHER if oft or einig else MITTEL, 'Kapitel heißt so'))
+    return out
+
+
 def haeufung(werte, breite):
     """Mitte der groessten Gruppe aehnlicher Werte und ihre Groesse"""
     if not werte:
@@ -280,12 +370,14 @@ def abspann(ms):
                         'Schrift auf Schwarz schon vor der Kapitelmarke' if schwarz else 'Kapitelmarke, in der Staffel gleich'))
             continue
         if b:
-            kurz = kuerzen(m, b, rest) if stark and n >= 4 else None
+            kurz = kuerzen(m, b, rest) if stark and n >= 4 and not m.get('bonus') and not m.get('grau') else None
             # eine Staffel kann auch zwei Arten von Abspann haben
             if kurz is not None and 6 < r - rest <= 25 and sum(abs(r - x) <= 5 for x in reste) < 4:
                 out.append((schwarz_davor(m, kurz), ende, SICHER, 'Schrift auf Schwarz, Beginn wie in der Staffel'))
             elif stark and abs(r - rest) <= 6 or sum(abs(r - x) <= 10 for x in reste) >= 4:
                 out.append((schwarz_davor(m, b[0]), ende, SICHER, 'Schrift auf Schwarz, in der Staffel gleich'))
+            elif m.get('bonus'):
+                out.append((schwarz_davor(m, b[0]), ende, MITTEL, 'langer Abspann am Schluss, davor noch Bonusmaterial'))
             elif kurz is not None:
                 out.append((schwarz_davor(m, kurz), ende, SICHER, 'Schrift auf Schwarz, Beginn wie in der Staffel'))
             elif stark and abs(r - rest) > 25:
@@ -297,6 +389,7 @@ def abspann(ms):
             ton = gleicher_ton(ms, lambda x: (max(0, x['dauer'] - ENDE), x['dauer']), 20)
         t = ton[i]
         if t and t[1] > m['dauer'] - 60:
+            t = (schwarz_vor_musik(m, t[0]),) + tuple(t[1:])
             passt = stark and t[2] >= 2 and abs(m['dauer'] - t[0] - rest) <= 8
             out.append((t[0], m['dauer'], SICHER if passt else MITTEL if t[2] >= 2 else UNSICHER, 'gleiche Musik am Schluss'))
         else:
@@ -674,7 +767,7 @@ def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=10):
 def staffel(ms, davor=()):
     """Alle Folgen einer Staffel in richtiger Reihenfolge -> je Folge {art: (von, bis, sicherheit, grund)}
     davor: die letzten Folgen der vorigen Staffel als [(messung, {art: (von, bis)})], nur als Hilfe"""
-    ab = abspann(ms)
+    ab = benannt(ms, 'Outro', abspann(ms))
     erst = intro_pruefen(ms, intro_genau(ms, intro(ms)))  # nur belegte Intros taugen als Vorlage
     inn = intro_nachsuchen(ms, erst, davor)
     reste = [m['dauer'] - z['Outro'][0] for m, z in davor if 'Outro' in z]
@@ -683,8 +776,10 @@ def staffel(ms, davor=()):
     hilfe = [(m, z['Intro'] + (SICHER, '')) for m, z in davor if 'Intro' in z][-4:]
     genau = intro_genau(ms + [m for m, _ in hilfe], inn + [f for _, f in hilfe])[:len(ms)]
     inn = intro_pruefen(ms, [f if f is a else g for f, a, g in zip(inn, erst, genau)])
+    inn = benannt(ms, 'Intro', inn)
     fest = fester_vorspann(ms, inn)
     rb, quoten = rueckblick(ms, fest, ab, davor)
+    rb = benannt(ms, 'Recap', rb)
     # Was in jeder Folge gleich am Anfang steht, ist kein Rueckblick
     rb = [None if r and t and t is not alt and r[1] <= t[1] + 8 else r for r, t, alt in zip(rb, fest, inn)]
     # Ein Vorspann gleich am Beginn sieht wie ein Rueckblick aus, weil es ihn in jeder Folge gibt

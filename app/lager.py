@@ -30,6 +30,7 @@ def start():
         CREATE TABLE IF NOT EXISTS zeit(id TEXT, art TEXT, von REAL, bis REAL, sicher TEXT, grund TEXT, urteil TEXT DEFAULT '',
             ein_von REAL, ein_bis REAL, vorher TEXT, PRIMARY KEY(id, art));
         CREATE TABLE IF NOT EXISTS ueberblick(serie TEXT, staffel INT, text TEXT, auffaellig INT, PRIMARY KEY(serie, staffel));
+        CREATE TABLE IF NOT EXISTS kapitel(id TEXT PRIMARY KEY, stand TEXT, namen TEXT);
         CREATE TABLE IF NOT EXISTS vergleich(serie TEXT, staffel INT, text TEXT, anders INT, PRIMARY KEY(serie, staffel));
         CREATE TABLE IF NOT EXISTS entfernt(id TEXT, art TEXT, zeiten TEXT, PRIMARY KEY(id, art));
         CREATE TABLE IF NOT EXISTS bisher(id TEXT PRIMARY KEY, zeiten TEXT);''')
@@ -75,7 +76,7 @@ def folgen_abgleich(items):
             db.executemany('UPDATE folge SET neu=1 WHERE id=?', [(i,) for i in ids - bekannt])
         weg = [r[0] for r in db.execute('SELECT id FROM folge') if r[0] not in ids] if ids else []
         for w in weg:
-            for t in ('folge', 'zeit', 'bisher'):
+            for t in ('folge', 'zeit', 'bisher', 'entfernt', 'kapitel'):
                 db.execute('DELETE FROM %s WHERE id=?' % t, (w,))
     for w in weg:
         if os.path.exists(datei(w) + '.npz'):

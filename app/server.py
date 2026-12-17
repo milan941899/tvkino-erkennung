@@ -167,7 +167,8 @@ class Seite(BaseHTTPRequestHandler):
                     r = zeilen('f.id IN (%s)' % ','.join('?' * len(wahl)), *wahl) if wahl else []
                     for f in r:
                         f['zeiten'] = {art: f['zeiten'][art]}
-                        f['bisher'] = {a: b for a, b in f['bisher'].items() if a == art}
+                        for k in ('bisher', 'jf'):
+                            f[k] = {a: b for a, b in f[k].items() if a == art}
                 self.aus(200, r)
             elif u.path == '/messdaten' and KENNUNG.match(q.get('id', '')):
                 d, name = daten(q['id'])
