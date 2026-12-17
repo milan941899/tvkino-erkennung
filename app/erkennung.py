@@ -8,7 +8,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 8                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 9                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -109,7 +109,12 @@ def messen(pfad, ziel, stopp=None):
 
 def laden(ziel):
     with np.load(ziel + '.npz') as d:
-        return {k: (float(d[k]) if k in ('ab', 'dauer') else d[k]) for k in d.files}
+        m = {k: (float(d[k]) if k in ('ab', 'dauer') else d[k]) for k in d.files}
+    # Manche Datei gibt mehr an, als wirklich drin ist. Gerechnet wird bis zum letzten Bild.
+    m['angabe'] = m['dauer']
+    if len(m['bilder']) / FPS < m['dauer'] - 5:
+        m['dauer'] = len(m['bilder']) / FPS
+    return m
 
 
 # ---------------------------------------------------------------- Abspann
@@ -254,7 +259,9 @@ def abspann(ms):
         if b:
             kurz = kuerzen(m, b, rest) if stark and n >= 4 else None
             # eine Staffel kann auch zwei Arten von Abspann haben
-            if stark and abs(r - rest) <= 6 or sum(abs(r - x) <= 10 for x in reste) >= 4:
+            if kurz is not None and 6 < r - rest <= 25 and sum(abs(r - x) <= 5 for x in reste) < 4:
+                out.append((kurz, ende, SICHER, 'Schrift auf Schwarz, Beginn wie in der Staffel'))
+            elif stark and abs(r - rest) <= 6 or sum(abs(r - x) <= 10 for x in reste) >= 4:
                 out.append((b[0], ende, SICHER, 'Schrift auf Schwarz, in der Staffel gleich'))
             elif kurz is not None:
                 out.append((kurz, ende, SICHER, 'Schrift auf Schwarz, Beginn wie in der Staffel'))
@@ -267,7 +274,8 @@ def abspann(ms):
             ton = gleicher_ton(ms, lambda x: (max(0, x['dauer'] - ENDE), x['dauer']), 20)
         t = ton[i]
         if t and t[1] > m['dauer'] - 60:
-            out.append((t[0], m['dauer'], MITTEL if t[2] >= 2 else UNSICHER, 'gleiche Musik am Schluss'))
+            passt = stark and t[2] >= 2 and abs(m['dauer'] - t[0] - rest) <= 8
+            out.append((t[0], m['dauer'], SICHER if passt else MITTEL if t[2] >= 2 else UNSICHER, 'gleiche Musik am Schluss'))
         else:
             out.append(None)
     return out
@@ -480,9 +488,49 @@ def fester_vorspann(ms, intros):
     return out
 
 
+def rueckblick_tafel(m, v, gut, kartei, weg):
+    """Schnelle Rueckblicke: vor einer schwarzen Stelle viele bekannte Bilder, danach ploetzlich keine mehr.
+    Rueckgabe (Ende, Anteil davor, Anteil danach, Zahl der bekannten Bilder) oder None"""
+    n = 400 * FPS
+    v, gut, b = v[:n], gut[:n].copy(), m['bilder'][:n]
+    for s in weg:
+        gut[int(s[0] * FPS):int(s[1] * FPS) + 1] = False
+    if not kartei or len(v) < n:
+        return None
+    bekannt = np.zeros(n, bool)
+    for w in kartei:
+        if len(w):
+            bekannt |= (v @ w.T).max(1) > .92
+    bekannt &= gut
+    start = 15 * FPS  # davor liegen Senderlogo und Titel
+    schwarz = (b.reshape(n, -1) < 14).mean(1) > .9
+    best = None
+    for a, c in laeufe(schwarz, 1):
+        if c - a < 2 or not start + 10 * FPS <= a <= 300 * FPS or gut[start:a].sum() < 20 or gut[c:c + 50 * FPS].sum() < 10 * FPS:
+            continue
+        davor, nah = bekannt[start:a].sum() / gut[start:a].sum(), bekannt[max(start, a - 25 * FPS):a].mean()
+        danach = bekannt[c:c + 50 * FPS].sum() / gut[c:c + 50 * FPS].sum()
+        if nah >= .1 and bekannt[start:start + 25 * FPS].any() and (best is None or davor - danach > best[1] - best[2]):
+            best = ((c - 1) / FPS, float(davor), float(danach), int(bekannt[start:a].sum()))
+    return best
+
+
+def tafeln_werten(out, tafeln):
+    sicher = [t[0] for t in tafeln if t and t[1] - t[2] >= .25 and t[2] <= .1 and t[3] >= 24]
+    neu = []
+    for f, t in zip(out, tafeln):
+        if t and t[2] <= .1:
+            stark = t[1] - t[2] >= .25 and t[3] >= 24
+            wie_andere = t[1] - t[2] >= .12 and t[3] >= 20 and sum(abs(t[0] - x) <= 20 for x in sicher) >= 2
+            if (stark or wie_andere) and (not f or f[2] != SICHER or -3 < t[0] - f[1] < 15):
+                f = (0.0, t[0], SICHER, '%d %% bekannte Bilder, nach dem Schwarz keine mehr' % round(100 * t[1]))
+        neu.append(f)
+    return neu
+
+
 def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=10):
     """Bilder vom Anfang, die schon in frueheren Folgen der Staffel zu sehen waren"""
-    out, kartei, anteile, quoten = [], [], [], []
+    out, kartei, anteile, quoten, tafeln = [], [], [], [], []
     for m, z in davor:
         v, gut = merkmale(m['bilder'])
         kartei.append(v[fuer_kartei(gut, (z.get('Intro'), z.get('Outro')))])
@@ -507,10 +555,13 @@ def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=10):
                         '%d %% der Bilder aus früheren Folgen' % round(100 * anteil))
         out.append(fund)
         anteile.append(anteil if fund else 0)
+        tafel = rueckblick_tafel(m, v, gut, kartei[-frueher:], [s for s in (intros[i],) if s])
+        tafeln.append(tafel)
         ab15 = slice(15 * FPS, 60 * FPS)
         quoten.append(float(treffer[ab15].sum() / gut[ab15].sum()) if kartei and len(treffer) >= 60 * FPS and gut[ab15].sum() > 20 * FPS else None)
         # Vorspann, Intro und Abspann dieser Folge gehoeren nicht in die Kartei
         kartei.append(v[fuer_kartei(gut, (intros[i], abspaenne[i]))])
+    out = tafeln_werten(out, tafeln)
     # Serien schneiden ihre Rueckblicke meist gleich lang: passt die Laenge zu mehreren sicheren, ist es einer
     sicher = [f[1] for f in out if f and f[2] == SICHER]
     return [(f[0], f[1], SICHER, f[3] + ', passt zur Staffel') if f and f[2] == MITTEL and (
@@ -528,8 +579,9 @@ def staffel(ms, davor=()):
     hilfe = [(m, z['Intro'] + (SICHER, '')) for m, z in davor if 'Intro' in z][-4:]
     inn = intro_genau(ms + [m for m, _ in hilfe], inn + [f for _, f in hilfe])[:len(ms)]
     fest = fester_vorspann(ms, inn)
-    rb, quoten = rueckblick(ms, inn, ab, davor)
+    rb, quoten = rueckblick(ms, fest, ab, davor)
     # Was in jeder Folge gleich am Anfang steht, ist kein Rueckblick
     rb = [None if r and t and t is not alt and r[1] <= t[1] + 8 else r for r, t, alt in zip(rb, fest, inn)]
     # quote: Anteil der Bilder vom Anfang, die es frueher schon gab (None = nicht zu sagen)
+    ab = [(a[0], m.get('angabe', m['dauer'])) + tuple(a[2:]) if a and a[1] >= m['dauer'] - 1 else a for m, a in zip(ms, ab)]
     return [dict({k: v for k, v in (('Recap', r), ('Intro', t), ('Outro', a)) if v}, quote=q) for r, t, a, q in zip(rb, fest, ab, quoten)]

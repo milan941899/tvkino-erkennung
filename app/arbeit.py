@@ -150,6 +150,11 @@ def funde_melden(name, da, ms, funde):
             ', nicht sicher bei ' + ', '.join('E%d' % n for n in unsicher) if unsicher else '',
             ', fällt auf ' + ', '.join(fremd) if fremd else ''))
     protokoll.schreib('%s, Überblick: %s' % (name, ' | '.join(teile)))
+    for f, m in zip(da, ms):
+        if m['dauer'] < .93 * m['angabe']:
+            auffaellig = True
+            teile.append('E%d: Video endet schon bei %s von %s, Datei wohl unvollständig' % (f['nr'], uhr(m['dauer']), uhr(m['angabe'])))
+            protokoll.schreib('%s %s' % (name, teile[-1]))
     if da:
         lager.tu('INSERT OR REPLACE INTO ueberblick VALUES(?,?,?,?)', da[0]['serie'], da[0]['staffel'], ' | '.join(teile), int(auffaellig))
 
@@ -250,7 +255,7 @@ def pruefe_staffel(j, serie, staffel, selbst):
     alle = erkennung.staffel(ms, vorige(serie, staffel)) if ms else []
     for f, m, funde in zip(da, ms, alle):
         lager.zeiten_merken(f['id'], funde)
-        lager.tu('UPDATE folge SET dauer=? WHERE id=?', m['dauer'], f['id'])
+        lager.tu('UPDATE folge SET dauer=? WHERE id=?', m['angabe'], f['id'])
         lager.bisher(f['id'], j.zeiten(f['id']))
     protokoll.schreib('%s: %d Folgen verglichen in %.0f s' % (name, len(da), time.time() - beginn))
     funde_melden(name, da, ms, alle)
