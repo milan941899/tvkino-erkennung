@@ -96,8 +96,9 @@ class Jellyfin:
         passt = lambda a: abs(a[0] - von) < .05 and abs(a[1] - bis) < .05
         if not any(passt(a) for a in jetzt):
             raise Fehler('Die Zeit ist in Jellyfin nicht angekommen')
+        neu = any(passt(a) and a[2] not in alt for a in jetzt)  # gleiche Zeit nicht doppelt stehen lassen
         for a in jetzt:
-            if a[2] in alt and not passt(a) and not dazu:
+            if a[2] in alt and (neu or not passt(a)) and not dazu:
                 self.entfernen(item, art, a[2])
 
     def entfernen(self, item, art, nummer):

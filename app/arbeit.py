@@ -413,21 +413,41 @@ def melde_urteil(nummer, art, wie, z, dazu=''):
                                                   ' gefunden %s %s (%s)' % (spanne((z['von'], z['bis'])), z['sicher'], z['grund']) if z else ' nicht gefunden', dazu))
 
 
-def berichtigen(nummer, art, von, bis):
-    """Vom Nutzer eingegebene Zeit uebernehmen und gleich eintragen"""
+def von_jellyfin(nummer, bisher, zeiten):
+    """Was Jellyfin selbst erkannt hat: {art: [von, bis]}. Steht dort inzwischen unsere Zeit, gilt die davor gemerkte."""
+    weg = {x['art']: json.loads(x['zeiten']) for x in lager.lies('SELECT * FROM entfernt WHERE id=?', nummer)}
+    out = {}
+    for art in NAMEN:
+        z, da = zeiten.get(art), bisher.get(art) or []
+        if z and z['ein_von'] is not None:
+            da = [a for a in da if abs(a[0] - z['ein_von']) >= .1 or abs(a[1] - z['ein_bis']) >= .1] or json.loads(z['vorher'] or '[]')
+        da = da or weg.get(art) or []
+        if da:
+            out[art] = max(da, key=lambda a: a[1] - a[0])[:2]
+    return out
+
+
+def berichtigen(nummer, art, von, bis, jellyfin=False):
+    """Vom Nutzer eingegebene oder von Jellyfin erkannte Zeit uebernehmen und gleich eintragen"""
     f = lager.lies('SELECT * FROM folge WHERE id=?', nummer)
     if not f or art not in NAMEN:
         raise Fehler('Diese Folge gibt es nicht')
+    if jellyfin and f[0]['dauer']:
+        bis = min(bis, f[0]['dauer'])  # manche Eintraege reichen knapp ueber das Ende hinaus
     if not 0 <= von < bis or bis - von < 1 or (f[0]['dauer'] and bis > f[0]['dauer'] + 2):
         raise Fehler('Die Zeiten passen nicht zur Folge')
     j = jelly()
     alt = lager.lies('SELECT * FROM zeit WHERE id=? AND art=?', nummer, art)
-    melde_urteil(nummer, art, 'BERICHTIGT', alt[0] if alt else None, ', richtig ist %s' % spanne((von, bis)))
+    melde_urteil(nummer, art, 'VON JELLYFIN' if jellyfin else 'BERICHTIGT', alt[0] if alt else None, ', richtig ist %s' % spanne((von, bis)))
+    grund = 'von Jellyfin übernommen' if jellyfin else 'von dir eingegeben'
     if alt:
-        lager.tu("UPDATE zeit SET von=?, bis=?, sicher='sicher', grund='von dir eingegeben', urteil='passt' WHERE id=? AND art=?", von, bis, nummer, art)
+        lager.tu("UPDATE zeit SET von=?, bis=?, sicher='sicher', grund=?, urteil='passt' WHERE id=? AND art=?", von, bis, grund, nummer, art)
     else:
-        lager.tu("INSERT INTO zeit(id,art,von,bis,sicher,grund,urteil) VALUES(?,?,?,?,'sicher','von dir eingegeben','passt')", nummer, art, von, bis)
+        lager.tu("INSERT INTO zeit(id,art,von,bis,sicher,grund,urteil) VALUES(?,?,?,?,'sicher',?,'passt')", nummer, art, von, bis, grund)
     eintragen(j, lager.lies('SELECT * FROM zeit WHERE id=? AND art=?', nummer, art)[0], zwang=True)
+    for x in lager.lies('SELECT * FROM entfernt WHERE id=? AND art=?', nummer, art):  # frueher herausgenommen: fuer 'Zuruecknehmen' merken
+        lager.tu("UPDATE zeit SET vorher=? WHERE id=? AND art=? AND COALESCE(vorher,'[]')='[]'", x['zeiten'], nummer, art)
+        lager.tu('DELETE FROM entfernt WHERE id=? AND art=?', nummer, art)
     return '%s %s eingetragen' % (NAMEN[art], spanne((von, bis)))
 
 

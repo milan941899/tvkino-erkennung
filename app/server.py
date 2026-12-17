@@ -53,7 +53,8 @@ def zeilen(wo, *a):
                         LEFT JOIN bisher b ON b.id=f.id WHERE ''' + wo + ' ORDER BY f.sname, f.staffel, f.nr', *a)
     for r in out:
         r['bisher'] = json.loads(r['bisher'] or '{}')
-        r['zeiten'] = {z['art']: z for z in lager.lies('SELECT art,von,bis,sicher,grund,urteil,ein_von,ein_bis FROM zeit WHERE id=?', r['id'])}
+        r['zeiten'] = {z['art']: z for z in lager.lies('SELECT art,von,bis,sicher,grund,urteil,ein_von,ein_bis,vorher FROM zeit WHERE id=?', r['id'])}
+        r['jf'] = arbeit.von_jellyfin(r['id'], r['bisher'], r['zeiten'])
     return out
 
 
@@ -246,7 +247,7 @@ class Seite(BaseHTTPRequestHandler):
                 raise ValueError
             return {'text': arbeit.urteil(str(d['id']), str(d['art']), d['urteil'], d.get('gleich') is True)}
         elif pfad == '/api/berichtigen':
-            return {'text': arbeit.berichtigen(str(d['id']), str(d['art']), float(d['von']), float(d['bis']))}
+            return {'text': arbeit.berichtigen(str(d['id']), str(d['art']), float(d['von']), float(d['bis']), d.get('jellyfin') is True)}
         elif pfad == '/api/eintragen':
             gut, gelassen, fraglich = arbeit.staffel_eintragen(str(d['serie']), int(d['staffel']), d.get('ersetzen') is True)
             return {'fraglich': fraglich, 'text': '%d Zeiten eingetragen' % gut + (', %d unverändert gelassen (schon richtig oder von Hand gesetzt)' % gelassen if gelassen else '')}
