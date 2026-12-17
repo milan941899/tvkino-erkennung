@@ -9,7 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 18                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 19                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -243,7 +243,18 @@ def kuerzen(m, b, rest):
     if k - 6 * FPS < 0 or dunkel[k + 3 * FPS:int((b[1] - m['ab']) * FPS) - 8 * FPS].mean() < .85:
         return None
     hell = np.where(~dunkel[k - 6 * FPS:k + 6 * FPS])[0]
-    return m['ab'] + (k - 6 * FPS + (int(hell[-1]) + 1 if len(hell) else 6 * FPS)) / FPS
+    i = k - 6 * FPS + (int(hell[-1]) + 1 if len(hell) else 6 * FPS)
+    # Eine dunkle Szene hat Farbe und helle Stellen. Steht davor schon farblose Schrift auf Schwarz, ist der Abspann in dieser
+    # Folge wirklich laenger: so weit zurueckgehen, wie es so aussieht
+    tafel = (m['werte'][:, 0] > .9) & (m['werte'][:, 2] < 1.5) & (m['werte'][:, 1] < .05)
+    anfang, luecke = max(0, int(round((b[0] - m['ab']) * FPS))), 0
+    for j in range(i - 1, anfang - 1, -1):
+        luecke = 0 if tafel[j] else luecke + 1
+        if luecke > 2:
+            break
+        if tafel[j]:
+            i = j
+    return m['ab'] + i / FPS
 
 
 def schwarz_davor(m, t, hoechstens=10):
@@ -898,6 +909,11 @@ def zweite_meinung(ms, funde, jf):
                 d = (j[art][0] - x[art][0], 0 if art == 'Outro' else j[art][1] - x[art][1])
                 if max(map(abs, d)) > 3:
                     weg.setdefault(art, []).append(d)
+    # Titelkarte mitten in der Folge, jedes Mal vor einem anderen Bild (z. B. Better Call Saul): nur Jellyfin findet sie ueber die
+    # Musik. Gleich lang in den meisten Folgen, also stimmt sie
+    allein = [j['Intro'][1] - j['Intro'][0] for x, j in zip(funde, jf) if 'Intro' in j and 'Intro' not in x and not x.get('deckt')]
+    ueblich, n = haeufung(allein, 3) if allein else (0, 0)
+    karte = len(intros) <= .2 * len(ms) and n >= 4 and n >= .6 * len(ms)
     out = []
     for m, x, j in zip(ms, funde, jf):
         neu = dict(x)
@@ -925,7 +941,7 @@ def zweite_meinung(ms, funde, jf):
             if art == 'Outro':
                 passt = von < m['dauer'] - 10 and sum(abs(m['dauer'] - von - r) <= 6 for r in reste) >= 3
             elif art == 'Intro':
-                passt = sum(abs((bis - von) - (z[1] - z[0])) <= 3 and abs(von - z[0]) <= 120 for z in intros) >= 3
+                passt = sum(abs((bis - von) - (z[1] - z[0])) <= 3 and abs(von - z[0]) <= 120 for z in intros) >= 3 or (karte and abs(bis - von - ueblich) <= 4)
             else:
                 passt = von <= 3 and (x.get('quote') or 0) >= .55 and sum(abs(bis - b) <= 12 for b in rueck) >= 2
             if passt and not any(a in x and min(bis, x[a][1]) - max(von, x[a][0]) > 3 for a in ('Recap', 'Intro', 'Outro')):
