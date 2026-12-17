@@ -8,7 +8,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 7                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 8                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -193,6 +193,21 @@ def vorziehen(m, t, hoechstens=12):
     return m['ab'] + i / FPS
 
 
+def kuerzen(m, b, rest):
+    """Die dunkle Strecke b beginnt schon in der letzten Szene: dort anfangen, wo der Abspann in den anderen Folgen beginnt.
+    Rueckgabe: neuer Beginn oder None, wenn das nicht passt"""
+    schluss = b[1] if b[1] < m['dauer'] - 45 else m['dauer']  # danach kann noch etwas anderes kommen, etwa eine Vorschau
+    ziel = schluss - rest
+    if not b[0] + 6 < ziel:
+        return None
+    dunkel = m['werte'][:, 0] > .88
+    k = int(round((ziel - m['ab']) * FPS))
+    if k - 6 * FPS < 0 or dunkel[k + 3 * FPS:int((b[1] - m['ab']) * FPS) - 8 * FPS].mean() < .85:
+        return None
+    hell = np.where(~dunkel[k - 6 * FPS:k + 6 * FPS])[0]
+    return m['ab'] + (k - 6 * FPS + (int(hell[-1]) + 1 if len(hell) else 6 * FPS)) / FPS
+
+
 def haeufung(werte, breite):
     """Mitte der groessten Gruppe aehnlicher Werte und ihre Groesse"""
     if not werte:
@@ -237,9 +252,12 @@ def abspann(ms):
                         'Schrift auf Schwarz schon vor der Kapitelmarke' if schwarz else 'Kapitelmarke, in der Staffel gleich'))
             continue
         if b:
+            kurz = kuerzen(m, b, rest) if stark and n >= 4 else None
             # eine Staffel kann auch zwei Arten von Abspann haben
             if stark and abs(r - rest) <= 6 or sum(abs(r - x) <= 10 for x in reste) >= 4:
                 out.append((b[0], ende, SICHER, 'Schrift auf Schwarz, in der Staffel gleich'))
+            elif kurz is not None:
+                out.append((kurz, ende, SICHER, 'Schrift auf Schwarz, Beginn wie in der Staffel'))
             elif stark and abs(r - rest) > 25:
                 out.append((b[0], ende, UNSICHER, 'weicht stark von den anderen Folgen ab'))
             else:
@@ -433,9 +451,38 @@ def merkmale(bilder):
     return v / (np.linalg.norm(v, axis=1, keepdims=True) + 1e-6), gut
 
 
+def fester_vorspann(ms, intros):
+    """Folgen ohne Intro, die alle mit denselben Bildern beginnen (z. B. ein gesprochener Vorspann): das ist das Intro"""
+    if len(ms) < 3:
+        return intros
+    n = 120 * FPS
+    w = [tuple(x[:n] for x in merkmale(m['bilder'][:n])) for m in ms]
+    out = []
+    for i, f in enumerate(intros):
+        if f and f[2] == SICHER:
+            out.append(f)
+            continue
+        v, gut = w[i]
+        treffer = []
+        for j in sorted((j for j in range(len(ms)) if j != i), key=lambda j: abs(j - i))[:4]:
+            best = np.zeros(len(v), bool)
+            for d in range(-2 * FPS, 2 * FPS + 1):
+                a, b = max(0, -d), min(len(v), len(w[j][0]) - d)
+                x = np.zeros(len(v), bool)
+                x[a:b] = ((v[a:b] * w[j][0][a + d:b + d]).sum(1) > .95) & gut[a:b] & w[j][1][a + d:b + d]
+                if x.sum() > best.sum():
+                    best = x
+            s = [s for s in laeufe(best, 6 * FPS) if s[0] <= 12 * FPS]
+            if s and best[s[0][0]:s[0][1]].sum() >= 10 * FPS:
+                treffer.append(s[0][1] / FPS)
+        ende, k = haeufung(treffer, 3)
+        out.append((0.0, ende, SICHER, 'gleicher Beginn in %d anderen Folgen' % k) if k >= 2 else f)
+    return out
+
+
 def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=10):
     """Bilder vom Anfang, die schon in frueheren Folgen der Staffel zu sehen waren"""
-    out, kartei, anteile = [], [], []
+    out, kartei, anteile, quoten = [], [], [], []
     for m, z in davor:
         v, gut = merkmale(m['bilder'])
         kartei.append(v[fuer_kartei(gut, (z.get('Intro'), z.get('Outro')))])
@@ -460,13 +507,15 @@ def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=10):
                         '%d %% der Bilder aus früheren Folgen' % round(100 * anteil))
         out.append(fund)
         anteile.append(anteil if fund else 0)
+        ab15 = slice(15 * FPS, 60 * FPS)
+        quoten.append(float(treffer[ab15].sum() / gut[ab15].sum()) if kartei and len(treffer) >= 60 * FPS and gut[ab15].sum() > 20 * FPS else None)
         # Vorspann, Intro und Abspann dieser Folge gehoeren nicht in die Kartei
         kartei.append(v[fuer_kartei(gut, (intros[i], abspaenne[i]))])
     # Serien schneiden ihre Rueckblicke meist gleich lang: passt die Laenge zu mehreren sicheren, ist es einer
     sicher = [f[1] for f in out if f and f[2] == SICHER]
     return [(f[0], f[1], SICHER, f[3] + ', passt zur Staffel') if f and f[2] == MITTEL and (
         sum(abs(f[1] - x) <= 12 for x in sicher) >= 2 or (q >= .55 and len(sicher) >= 2 and f[1] <= max(sicher) + 15)) else f
-            for f, q in zip(out, anteile)]
+            for f, q in zip(out, anteile)], quoten
 
 
 def staffel(ms, davor=()):
@@ -478,5 +527,9 @@ def staffel(ms, davor=()):
           sum(abs(m['dauer'] - a[0] - x) <= 10 for x in reste) >= 2 else a for m, a in zip(ms, ab)]
     hilfe = [(m, z['Intro'] + (SICHER, '')) for m, z in davor if 'Intro' in z][-4:]
     inn = intro_genau(ms + [m for m, _ in hilfe], inn + [f for _, f in hilfe])[:len(ms)]
-    rb = rueckblick(ms, inn, ab, davor)
-    return [{k: v for k, v in (('Recap', r), ('Intro', t), ('Outro', a)) if v} for r, t, a in zip(rb, inn, ab)]
+    fest = fester_vorspann(ms, inn)
+    rb, quoten = rueckblick(ms, inn, ab, davor)
+    # Was in jeder Folge gleich am Anfang steht, ist kein Rueckblick
+    rb = [None if r and t and t is not alt and r[1] <= t[1] + 8 else r for r, t, alt in zip(rb, fest, inn)]
+    # quote: Anteil der Bilder vom Anfang, die es frueher schon gab (None = nicht zu sagen)
+    return [dict({k: v for k, v in (('Recap', r), ('Intro', t), ('Outro', a)) if v}, quote=q) for r, t, a, q in zip(rb, fest, ab, quoten)]

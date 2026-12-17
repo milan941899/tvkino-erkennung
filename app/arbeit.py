@@ -257,7 +257,9 @@ def pruefe_staffel(j, serie, staffel, selbst):
     gut = 0
     if selbst or lager.wert('sofort') == '1':
         lage['text'] = name + ': sichere Zeiten werden eingetragen'
-        for f in da:
+        bekannt = {f['nr'] for f in da}
+        for f, fund in zip(da, alle):
+            ueberholt(j, f, name, fund)
             for z in lager.lies("SELECT * FROM zeit WHERE id=? AND urteil!='falsch' AND (sicher='sicher' OR urteil='passt')", f['id']):
                 if z['ein_von'] is not None:
                     if abs(z['von'] - z['ein_von']) < 1 and abs(z['bis'] - z['ein_bis']) < 1 and f['id'] not in frisch:
@@ -265,7 +267,7 @@ def pruefe_staffel(j, serie, staffel, selbst):
                     if f['id'] not in frisch and not j.zeiten(z['id']).get(z['art']):
                         continue  # in Jellyfin geloescht, das soll so bleiben
                 gut += eintragen(j, z, vorsichtig=True) is True
-            aufraeumen(j, f, name)
+            aufraeumen(j, f, name, fund['quote'] if f['nr'] - 1 in bekannt else None, f['nr'] == 1 and staffel == 1)
         protokoll.schreib('%s: %d Zeiten eingetragen' % (name, gut))
     lager.tu('UPDATE folge SET neu=0 WHERE serie=? AND staffel=?', serie, staffel)
     return True
@@ -307,13 +309,31 @@ def staffel_eintragen(serie, staffel, ersetzen=False):
     return gut, gelassen, fraglich
 
 
-def aufraeumen(j, f, name):
-    """Automatischen Rueckblick aus Jellyfin nehmen, wenn mitten darin das sicher erkannte Intro liegt: den gibt es dann nicht"""
+def ueberholt(j, f, name, fund):
+    """Frueher Eingetragenes herausnehmen, das die verbesserte Erkennung nicht mehr findet"""
+    for z in lager.lies("SELECT * FROM zeit WHERE id=? AND ein_von IS NOT NULL AND urteil!='passt'", f['id']):
+        if z['art'] in fund:
+            continue
+        for a in j.zeiten(f['id']).get(z['art'], []):
+            if abs(a[0] - z['ein_von']) < .1 and abs(a[1] - z['ein_bis']) < .1:
+                j.entfernen(f['id'], z['art'], a[2])
+                protokoll.schreib('%s E%02d: %s %s wieder herausgenommen' % (name, f['nr'], NAMEN[z['art']], spanne(a)))
+        if json.loads(z['vorher'] or '[]'):
+            lager.tu('INSERT OR REPLACE INTO entfernt VALUES(?,?,?)', f['id'], z['art'], z['vorher'])
+        lager.tu('DELETE FROM zeit WHERE id=? AND art=?', f['id'], z['art'])
+        lager.bisher(f['id'], j.zeiten(f['id']))
+
+
+def aufraeumen(j, f, name, quote, erste):
+    """Automatischen Rueckblick aus Jellyfin nehmen, den es nicht geben kann: mitten darin liegt das sicher erkannte Intro,
+    es ist die allererste Folge, oder fast kein Bild davon kam in den Folgen davor vor"""
     z = {x['art']: x for x in lager.lies('SELECT * FROM zeit WHERE id=?', f['id'])}
     intro = z.get('Intro')
-    if 'Recap' in z or not intro or intro['sicher'] != 'sicher' or intro['urteil'] == 'falsch':
+    if 'Recap' in z:
         return
-    falsch = [a for a in j.zeiten(f['id']).get('Recap', []) if a[0] < intro['von'] and a[1] > intro['bis']]
+    gut = intro and intro['sicher'] == 'sicher' and intro['urteil'] != 'falsch'
+    neu = erste or (quote is not None and quote < .08)
+    falsch = [a for a in j.zeiten(f['id']).get('Recap', []) if neu or (gut and a[0] < intro['von'] and a[1] > intro['bis'])]
     hand = j.von_hand(f['id']) if falsch else None
     if not falsch or hand is None or hand.get('Recap'):
         return
@@ -321,7 +341,8 @@ def aufraeumen(j, f, name):
     for a in falsch:
         j.entfernen(f['id'], 'Recap', a[2])
     lager.bisher(f['id'], j.zeiten(f['id']))
-    protokoll.schreib('%s E%02d: falscher Rückblick %s aus Jellyfin entfernt, das Intro liegt mittendrin' % (name, f['nr'], spanne(falsch[0])))
+    protokoll.schreib('%s E%02d: falscher Rückblick %s aus Jellyfin entfernt, %s' % (
+        name, f['nr'], spanne(falsch[0]), 'erste Folge der Serie' if erste else 'die Bilder sind neu' if neu else 'das Intro liegt mittendrin'))
 
 
 def zuruecknehmen(serie, staffel):
