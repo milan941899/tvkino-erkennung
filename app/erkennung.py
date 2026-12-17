@@ -8,7 +8,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 12                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 13                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -499,20 +499,39 @@ def fester_vorspann(ms, intros):
             out.append(f)
             continue
         v, gut = w[i]
-        treffer = []
+        treffer, titel = [], []
         for j in sorted((j for j in range(len(ms)) if j != i), key=lambda j: abs(j - i))[:4]:
             best = np.zeros(len(v), bool)
             for d in range(-2 * FPS, 2 * FPS + 1):
                 a, b = max(0, -d), min(len(v), len(w[j][0]) - d)
                 x = np.zeros(len(v), bool)
-                x[a:b] = ((v[a:b] * w[j][0][a + d:b + d]).sum(1) > .95) & gut[a:b] & w[j][1][a + d:b + d]
+                x[a:b] = ((v[a:b] * w[j][0][a + d:b + d]).sum(1) > .92) & gut[a:b] & w[j][1][a + d:b + d]
                 if x.sum() > best.sum():
                     best = x
             s = [s for s in laeufe(best, 6 * FPS) if s[0] <= 12 * FPS]
             if s and best[s[0][0]:s[0][1]].sum() >= 10 * FPS:
                 treffer.append(s[0][1] / FPS)
-        ende, k = haeufung(treffer, 3)
-        out.append((0.0, ende, SICHER, 'gleicher Beginn in %d anderen Folgen' % k) if k >= 2 else f)
+            elif s and s[0][1] >= 8 * FPS and best[s[0][0]:s[0][1]].sum() >= 3 * FPS:
+                titel.append(s[0][1] / FPS)  # laenger als ein Senderlogo: der Titel der Serie
+        for liste, wort in ((treffer, 'gleicher Beginn'), (titel, 'Titel am Anfang, gleich')):
+            ende, k = haeufung(liste, 3)
+            if k >= 2:
+                # Eine Texttafel gleich danach gehoert noch dazu, bis zur ersten Szene
+                b = ms[i]['bilder'][:n].reshape(-1, 336)
+                tafel = (b < np.median(b, 1)[:, None] + 10).mean(1) > .8
+                tafel &= np.median(b, 1) < 24
+                z = int(ende * FPS)
+                while z < len(b) and z < ende * FPS + 18 * FPS and tafel[z:z + 2].any():
+                    z += 1
+                f = (0.0, z / FPS, SICHER, wort + ' in %d anderen Folgen' % k)
+                break
+        out.append(f)
+    # Faengt die erste Szene dunkel an, laeuft die Texttafel scheinbar zu lang: dann gilt, was in der Staffel ueblich ist
+    for wort in ('gleicher Beginn', 'Titel am Anfang'):
+        ende = sorted(f[1] for f in out if f and f[3].startswith(wort))
+        if len(ende) >= 4:
+            mitte = ende[len(ende) // 2]
+            out = [(f[0], mitte) + f[2:] if f and f[3].startswith(wort) and f[1] > mitte + 6 else f for f in out]
     return out
 
 
@@ -654,6 +673,8 @@ def staffel(ms, davor=()):
     rb = [None if r and t and t is not alt and r[1] <= t[1] + 8 else r for r, t, alt in zip(rb, fest, inn)]
     # Ein Vorspann gleich am Beginn sieht wie ein Rueckblick aus, weil es ihn in jeder Folge gibt
     rb = [None if r and t and t[2] != UNSICHER and min(r[1], t[1]) - t[0] > .5 * (r[1] - r[0]) else r for r, t in zip(rb, fest)]
+    # Beginnt nach dem Titel gleich der Rueckblick, deckt der ihn mit ab
+    fest = [None if r and t and t[3].startswith('Titel am Anfang') and r[1] > t[1] else t for r, t in zip(rb, fest)]
     # quote: Anteil der Bilder vom Anfang, die es frueher schon gab (None = nicht zu sagen)
     ab = [(a[0], m.get('angabe', m['dauer'])) + tuple(a[2:]) if a and a[1] >= m['dauer'] - 1 else a for m, a in zip(ms, ab)]
     return [dict({k: v for k, v in (('Recap', r), ('Intro', t), ('Outro', a)) if v}, quote=q) for r, t, a, q in zip(rb, fest, ab, quoten)]
