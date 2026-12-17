@@ -6,21 +6,33 @@ import threading
 
 import numpy as np
 
-REGELN = 3                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 4                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
 ITEM = 1365 / 11025        # Abstand zweier Werte im Ton-Abdruck in Sekunden
 POP = np.array([bin(i).count('1') for i in range(65536)], dtype=np.uint8)
 SICHER, MITTEL, UNSICHER = 'sicher', 'mittel', 'unsicher'
-prozess = {'p': None, 'datei': '', 'dauer': 0, 'video': '', 'pausiert': 0}
+laufend = {}               # ziel -> {'pid', 'datei', 'dauer', 'pausiert'} der gerade laufenden Messungen
 
 
-def anteil():
-    """Wie viel der laufenden Folge schon gelesen ist (0 bis 1)"""
-    try:
-        return min(1, os.path.getsize(prozess['datei']) / 336 / FPS / prozess['dauer']) if prozess['p'] else 0
-    except (OSError, ZeroDivisionError):
-        return 0
+def anteile():
+    """Wie weit jede laufende Messung ist (0 bis 1)"""
+    out = []
+    for x in list(laufend.values()):
+        try:
+            out.append(min(1, os.path.getsize(x['datei']) / 336 / FPS / x['dauer']))
+        except (OSError, ZeroDivisionError):
+            out.append(0)
+    return out
+
+
+def signal_an_alle(welches):
+    for x in list(laufend.values()):
+        try:
+            os.kill(x['pid'], welches)
+        except ProcessLookupError:
+            pass
+
 
 
 class Abbruch(Exception):
@@ -52,8 +64,8 @@ def messen(pfad, ziel, stopp=None):
     if ton:
         cmd += ['-map', '0:a:0', '-ac', '2', '-f', 'chromaprint', '-fp_format', 'raw', fp]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    prozess.update(p=p, datei=klein, dauer=dauer, video='%s %sx%s %s %s B/s' % tuple(
-        video.get(k, '?') for k in ('codec_name', 'width', 'height', 'pix_fmt', 'avg_frame_rate')))
+    info = laufend[ziel] = {'pid': p.pid, 'datei': klein, 'dauer': dauer, 'pausiert': 0, 'cpu': 0, 'video': '%s %sx%s %s %s B/s' % tuple(
+        video.get(k, '?') for k in ('codec_name', 'width', 'height', 'pix_fmt', 'avg_frame_rate'))}
     fehler = []
     leser = threading.Thread(target=lambda: fehler.append(p.stderr.read()), daemon=True)
     leser.start()
@@ -66,7 +78,10 @@ def messen(pfad, ziel, stopp=None):
             f = np.frombuffer(roh, np.uint8).reshape(144, 256, 3)
             hoch, tief = f.max(2), f.min(2)
             werte.append(((hoch < 12).mean(), (hoch > 120).mean(), (hoch - tief)[7:].mean()))
-        code = p.wait()
+        _, status, verbrauch = os.wait4(p.pid, 0)
+        code = p.returncode = os.waitstatus_to_exitcode(status)
+        laufend.pop(ziel, None)
+        info['cpu'] = verbrauch.ru_utime + verbrauch.ru_stime
         leser.join(5)
         if stopp and stopp():
             raise Abbruch()
@@ -78,8 +93,9 @@ def messen(pfad, ziel, stopp=None):
         np.savez_compressed(ziel + '.tmp.npz', bilder=bilder, werte=np.array(werte, np.float32).reshape(-1, 3),
                             ab=ab, dauer=dauer, kapitel=np.array(kapitel), ton=abdruck)
         os.replace(ziel + '.tmp.npz', ziel + '.npz')
+        return info
     finally:
-        prozess['p'] = None
+        laufend.pop(ziel, None)
         if p.poll() is None:
             p.kill()
             p.wait()
@@ -382,7 +398,10 @@ def rueckblick(ms, intros, abspaenne, gleich=.955, frueher=10):
             if s:
                 nimm[int(s[0] * FPS):int(s[1] * FPS) + 1] = False
         kartei.append(v[nimm])
-    return out
+    # Serien schneiden ihre Rueckblicke meist gleich lang: passt die Laenge zu mehreren sicheren, ist es einer
+    sicher = [f[1] for f in out if f and f[2] == SICHER]
+    return [(f[0], f[1], SICHER, f[3] + ', Länge wie in der Staffel') if f and f[2] == MITTEL and sum(abs(f[1] - x) <= 12 for x in sicher) >= 2
+            else f for f in out]
 
 
 def staffel(ms):

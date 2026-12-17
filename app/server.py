@@ -41,7 +41,7 @@ def stand():
             wissen.update(version='', skipper='')
     return {'programm': update.VERSION, 'update': update.verfuegbar(), 'updatetext': update.fund['text'], 'misslungen': update.misslungen(),
             'schluessel': bool(lager.wert('schluessel')), 'adresse': lager.wert('adresse', os.environ.get('JELLYFIN', '')),
-            'version': wissen['version'], 'skipper': wissen['skipper'], 'lage': dict(arbeit.lage, wartend=len(arbeit.auftraege), folge=arbeit.erkennung.anteil()),
+            'version': wissen['version'], 'skipper': wissen['skipper'], 'lage': dict(arbeit.lage, wartend=len(arbeit.auftraege), folge=sum(arbeit.erkennung.anteile()), folgen=arbeit.erkennung.anteile()),
             'alle': len(alle), 'alleoffen': sum(1 for r in lager.lies("SELECT serie, staffel FROM folge WHERE stand=''") if (r['serie'], r['staffel']) in alle),
             'pause': lager.wert('pause') == '1', 'sofort': lager.wert('sofort') == '1', 'durch': lager.wert('durch') == '1', 'anschauen': lager.lies('SELECT COUNT(*) n FROM zeit WHERE ' + ANSCHAUEN)[0]['n'],
             'nachts': lager.wert('nachts') == '1', 'ab': lager.wert('ab', '1'),
@@ -144,8 +144,8 @@ class Seite(BaseHTTPRequestHandler):
                 self.aus(200, str(update.VERSION).encode(), 'text/plain')
             elif u.path == '/api/protokoll':
                 l = arbeit.lage
-                self.aus(200, {'text': '\n'.join(protokoll.kopf(update.VERSION) + ['Jetzt: %s, %.0f %% der Folge, %d Staffeln offen' % (
-                    l['text'], arbeit.erkennung.anteil() * 100, len(arbeit.liste_alle()))] + protokoll.ende())})
+                self.aus(200, {'text': '\n'.join(protokoll.kopf(update.VERSION) + ['Jetzt: %s, %.0f %% einer Folge, %d Staffeln offen' % (
+                    l['text'], sum(arbeit.erkennung.anteile()) * 100, len(arbeit.liste_alle()))] + protokoll.ende())})
             elif u.path == '/api/stand':
                 self.aus(200, stand())
             elif u.path == '/api/staffel':
@@ -219,6 +219,8 @@ class Seite(BaseHTTPRequestHandler):
             nummer = update.einspielen()
             threading.Timer(1, neustart).start()
             return {'text': 'Version %d wird gestartet, einen Moment …' % nummer}
+        elif pfad == '/api/protokoll-leeren':
+            protokoll.leeren()
         elif pfad == '/api/alle':
             arbeit.alle_starten()
         elif pfad == '/api/weiter':

@@ -24,6 +24,14 @@ def schreib(text):
             pass
 
 
+def leeren():
+    with SCHLOSS:
+        for n in (DATEI, DATEI + '.alt'):
+            if os.path.exists(n):
+                os.remove(n)
+    schreib('Protokoll geleert')
+
+
 def zeile(pfad, ersatz='?'):
     try:
         with open(pfad) as f:

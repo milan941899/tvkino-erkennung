@@ -1,17 +1,19 @@
 """Arbeitet Staffeln ab: auf Knopfdruck sofort, sonst nachts und nur, wenn niemand schaut"""
 import json
 import os
-import resource
 import signal
 import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 
 import erkennung
 import lager
 import protokoll
 from jellyfin import Fehler, Jellyfin
 
+# HEVC nutzt nur gut 3 Threads je Folge, darum zwei nebeneinander
+GLEICHZEITIG = int(os.environ.get('GLEICHZEITIG', '2' if (os.cpu_count() or 1) >= 4 else '1'))
 RUHE, TAKT = 120, int(os.environ.get('TAKT', '300'))
 lage = {'text': 'bereit', 'teil': 0, 'von': 0, 'fehler': '', 'pause': False, 'geschaut': 0}
 auftraege, wecker = [], threading.Event()
@@ -56,43 +58,44 @@ def stoert(j):
 
 
 def wachen(j, ende):
-    """Haelt die Messung an, solange jemand ueber Jellyfin schaut"""
-    still, seit = False, 0
-    while not ende.wait(5 if still else 15):
+    """Haelt die Messungen an, solange jemand ueber Jellyfin schaut"""
+    seit = 0
+    while not ende.wait(5 if seit else 15):
         try:
             schaut = stoert(j)
         except Fehler:
             schaut = False
-        p = erkennung.prozess['p']
-        if p and schaut != still and p.poll() is None:
-            p.send_signal(signal.SIGSTOP if schaut else signal.SIGCONT)
-            still = schaut
-            lage['pause'] = schaut
-            protokoll.schreib('Pause, es schaut jemand' if schaut else 'weiter nach %.0f s Pause' % (time.time() - seit))
-            if not schaut:
-                erkennung.prozess['pausiert'] += time.time() - seit
-            seit = time.time()
-        elif not p:
-            still = lage['pause'] = False
-    p = erkennung.prozess['p']
-    if still and p and p.poll() is None:
-        p.send_signal(signal.SIGCONT)
+        if schaut and erkennung.laufend:
+            erkennung.signal_an_alle(signal.SIGSTOP)  # auch eine Messung, die gerade erst begonnen hat
+            if not seit:
+                seit = time.time()
+                lage['pause'] = True
+                protokoll.schreib('Pause, es schaut jemand')
+        elif seit:
+            seit = weiter(seit)
+    if seit:
+        weiter(seit)
+
+
+def weiter(seit):
+    erkennung.signal_an_alle(signal.SIGCONT)
+    for x in list(erkennung.laufend.values()):
+        x['pausiert'] += time.time() - seit
     lage['pause'] = False
+    protokoll.schreib('weiter nach %.0f s Pause' % (time.time() - seit))
+    return 0
 
 
 def messuhr(pfad):
     """Nimmt Tempo, Prozessor und Festplatte fuer das Protokoll auf"""
     lesen = protokoll.lesetempo(pfad)
-    cpu = lambda: sum(resource.getrusage(resource.RUSAGE_CHILDREN)[:2])
-    t, c, d = time.time(), cpu(), protokoll.drossel()
-    erkennung.prozess['pausiert'] = 0
+    t, d = time.time(), protokoll.drossel()
 
-    def fertig():
-        p = erkennung.prozess
-        sek = max(.1, time.time() - t - p['pausiert'])
+    def fertig(x):
+        sek = max(.1, time.time() - t - x['pausiert'])
         return '%.0f s für %.0f min (%.0fx) | %s | %.1f Mbit/s | %.1f Kerne genutzt, %.0f s gebremst | Platte %.0f MB/s | Last %s' % (
-            sek, p['dauer'] / 60, p['dauer'] / sek, p['video'], os.path.getsize(pfad) * 8e-6 / p['dauer'], (cpu() - c) / sek,
-            protokoll.drossel() - d, lesen, protokoll.zeile('/proc/loadavg')[:4]) + (', %.0f s Pause' % p['pausiert'] if p['pausiert'] else '')
+            sek, x['dauer'] / 60, x['dauer'] / sek, x['video'], os.path.getsize(pfad) * 8e-6 / x['dauer'], x['cpu'] / sek,
+            protokoll.drossel() - d, lesen, protokoll.zeile('/proc/loadavg')[:4]) + (', %.0f s Pause' % x['pausiert'] if x['pausiert'] else '')
     return fertig
 
 
@@ -159,46 +162,66 @@ def pruefe(serie, staffel, selbst=False):
         ende.set()
 
 
+def messe(j, f, selbst, stand):
+    """Eine Folge messen. Rueckgabe: False, wenn abgebrochen werden soll"""
+    while selbst and not halt['an'] and darf() and stoert(j):
+        stand['wartet'] = 'wartet, weil gerade jemand schaut'
+        halt_warten(10)
+    stand['wartet'] = ''
+    if halt['an'] or (selbst and not darf()):
+        return False
+    if f['neu']:  # vielleicht wird die Datei gerade noch kopiert
+        while not halt['an']:
+            s = os.stat(f['pfad'])
+            rest = RUHE - (time.time() - max(s.st_mtime, s.st_ctime))
+            if not 0 < rest <= RUHE:
+                break
+            stand['wartet'] = 'wartet, bis Folge %d fertig kopiert ist' % f['nr']
+            halt_warten(min(rest, 10))
+        stand['wartet'] = ''
+    if halt['an']:
+        return False
+    kenn, wer = kennung(f['pfad']), '%s S%02dE%02d' % (f['sname'], f['staffel'], f['nr'])
+    stand['laeuft'].append(f['nr'])
+    try:
+        fertig = messuhr(f['pfad'])
+        info = erkennung.messen(f['pfad'], lager.datei(f['id']), lambda: halt['an'])
+        lager.tu("UPDATE folge SET stand=?, fehler='' WHERE id=?", kenn, f['id'])
+        stand['frisch'].add(f['id'])
+        protokoll.schreib(wer + ': ' + fertig(info))
+    except erkennung.Abbruch:
+        protokoll.schreib(wer + ': angehalten')
+        return False
+    except Exception as e:  # eine kaputte Datei darf die Staffel nicht aufhalten
+        protokoll.schreib('%s: FEHLER %s %s' % (wer, type(e).__name__, str(e)[:300]))
+        lager.tu('UPDATE folge SET fehler=?, stand=? WHERE id=?', str(e)[:200], kenn, f['id'])
+    finally:
+        stand['laeuft'].remove(f['nr'])
+    return True
+
+
 def pruefe_staffel(j, serie, staffel, selbst):
     liste = folgen(serie, staffel)
     if not liste:
         return True
-    name, frisch = '%s, Staffel %d' % (liste[0]['sname'], staffel), set()
-    for n, f in enumerate(liste):
-        while selbst and not halt['an'] and darf() and stoert(j):
-            lage.update(text='wartet, weil gerade jemand schaut', teil=n, von=len(liste))
-            halt_warten(10)
-        if halt['an'] or (selbst and not darf()):
-            return False
-        lage.update(text='%s: Folge %d wird gemessen' % (name, f['nr']), teil=n, von=len(liste))
+    name, stand = '%s, Staffel %d' % (liste[0]['sname'], staffel), {'laeuft': [], 'wartet': '', 'frisch': set()}
+    zu_messen = []
+    for f in liste:
         if not os.path.exists(f['pfad']):
             lager.tu("UPDATE folge SET fehler='Datei im Container nicht zu sehen' WHERE id=?", f['id'])
-            continue
-        if not offen(f):
-            continue
-        if f['neu']:  # vielleicht wird die Datei gerade noch kopiert
-            while not halt['an']:
-                s = os.stat(f['pfad'])
-                rest = RUHE - (time.time() - max(s.st_mtime, s.st_ctime))
-                if not 0 < rest <= RUHE:
-                    break
-                lage['text'] = '%s: Folge %d, wartet bis die Datei fertig kopiert ist' % (name, f['nr'])
-                halt_warten(min(rest, 10))
-            lage['text'] = '%s: Folge %d wird gemessen' % (name, f['nr'])
-        stand = kennung(f['pfad'])
-        wer = '%s S%02dE%02d' % (f['sname'], f['staffel'], f['nr'])
-        try:
-            uhr = messuhr(f['pfad'])
-            erkennung.messen(f['pfad'], lager.datei(f['id']), lambda: halt['an'])
-            lager.tu("UPDATE folge SET stand=?, fehler='' WHERE id=?", stand, f['id'])
-            frisch.add(f['id'])
-            protokoll.schreib(wer + ': ' + uhr())
-        except erkennung.Abbruch:
-            protokoll.schreib(wer + ': angehalten')
+        elif offen(f):
+            zu_messen.append(f)
+    with ThreadPoolExecutor(GLEICHZEITIG) as arbeiter:
+        auftrag = [arbeiter.submit(messe, j, f, selbst, stand) for f in zu_messen]
+        while not all(a.done() for a in auftrag):
+            nrn = sorted(stand['laeuft'])
+            lage.update(teil=len(liste) - len(zu_messen) + sum(a.done() for a in auftrag), von=len(liste),
+                        text='%s: %s' % (name, stand['wartet'] or ('Folge %s wird gemessen' % nrn[0] if len(nrn) == 1 else
+                                                                  'Folgen %s werden gemessen' % ' und '.join(map(str, nrn)))))
+            time.sleep(.5)
+        if not all(a.result() for a in auftrag):
             return False
-        except Exception as e:  # eine kaputte Datei darf die Staffel nicht aufhalten
-            protokoll.schreib('%s: FEHLER %s %s' % (wer, type(e).__name__, str(e)[:300]))
-            lager.tu('UPDATE folge SET fehler=?, stand=? WHERE id=?', str(e)[:200], stand, f['id'])
+    frisch = stand['frisch']
     lage.update(text=name + ': Folgen werden verglichen', teil=len(liste), von=len(liste))
     # doppelte Dateien derselben Folge wuerden sich gegenseitig als Rueckblick erkennen
     da, nummern = [], set()
@@ -435,7 +458,5 @@ def stopp():
 
 
 def messung_beenden():
-    p = erkennung.prozess['p']
-    if p:
-        p.terminate()
-        p.send_signal(signal.SIGCONT)
+    erkennung.signal_an_alle(signal.SIGTERM)
+    erkennung.signal_an_alle(signal.SIGCONT)
