@@ -130,13 +130,14 @@ def funde_melden(name, da, ms, funde):
         if gemeldet.get(f['id']) != text:
             gemeldet[f['id']] = text
             protokoll.schreib('  ' + text)
-    teile, auffaellig = [], False
+    teile, auffaellig, ohne_intro = [], False, False
     for art, titel in NAMEN.items():
         # Vergleichswert: Abspann = Abstand zum Ende, sonst die Laenge
         werte = {f['nr']: (m['dauer'] - x[art][0] if art == 'Outro' else x[art][1] - x[art][0]) for f, m, x in zip(da, ms, funde) if art in x}
         if not werte:
             teile.append(titel + ' nirgends')
-            auffaellig |= art == 'Outro' or (art == 'Intro' and len(da) >= 4)
+            auffaellig |= art == 'Outro'
+            ohne_intro = art == 'Intro' and len(da) >= 4
             continue
         mitte = sorted(werte.values())[len(werte) // 2]
         weite = 12 if art == 'Outro' else 8
@@ -156,7 +157,7 @@ def funde_melden(name, da, ms, funde):
             teile.append('E%d: Video endet schon bei %s von %s, Datei wohl unvollständig' % (f['nr'], uhr(m['dauer']), uhr(m['angabe'])))
             protokoll.schreib('%s %s' % (name, teile[-1]))
     if da:
-        lager.tu('INSERT OR REPLACE INTO ueberblick VALUES(?,?,?,?)', da[0]['serie'], da[0]['staffel'], ' | '.join(teile), int(auffaellig))
+        lager.tu('INSERT OR REPLACE INTO ueberblick VALUES(?,?,?,?)', da[0]['serie'], da[0]['staffel'], ' | '.join(teile), 1 if auffaellig else 2 if ohne_intro else 0)
 
 
 def pruefe(serie, staffel, selbst=False):

@@ -88,6 +88,9 @@ def messen(pfad, ziel, stopp=None):
         leser.join(5)
         if stopp and stopp():
             raise Abbruch()
+        gelesen = os.path.getsize(klein) / 336 / FPS if os.path.exists(klein) else 0
+        if not werte and gelesen:
+            raise ValueError('Datei unvollständig: Video endet schon bei %d:%02d von %d:%02d' % (*divmod(int(gelesen), 60), *divmod(int(dauer), 60)))
         if code or not os.path.exists(klein):
             raise ValueError('ffmpeg: ' + (fehler[0].decode('utf-8', 'replace').strip()[-200:] if fehler else str(code)))
         bilder = np.fromfile(klein, np.uint8)
