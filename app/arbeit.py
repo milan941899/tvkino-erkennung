@@ -204,6 +204,18 @@ def messe(j, f, selbst, stand):
     return True
 
 
+def vorige(serie, staffel):
+    """Die letzten gemessenen Folgen der vorigen Staffel mit ihren sicheren Zeiten"""
+    r = lager.lies('SELECT MAX(staffel) s FROM folge WHERE serie=? AND staffel<? AND dauer>0', serie, staffel)[0]['s']
+    out = []
+    for f in folgen(serie, r)[-10:] if r else []:
+        if os.path.exists(lager.datei(f['id']) + '.npz'):
+            z = {x['art']: (x['von'], x['bis']) for x in lager.lies(
+                "SELECT * FROM zeit WHERE id=? AND urteil!='falsch' AND (sicher='sicher' OR urteil='passt')", f['id'])}
+            out.append((erkennung.laden(lager.datei(f['id'])), z))
+    return out
+
+
 def pruefe_staffel(j, serie, staffel, selbst):
     liste = folgen(serie, staffel)
     if not liste:
@@ -235,7 +247,7 @@ def pruefe_staffel(j, serie, staffel, selbst):
             da.append(f)
     beginn = time.time()
     ms = [erkennung.laden(lager.datei(f['id'])) for f in da]
-    alle = erkennung.staffel(ms) if ms else []
+    alle = erkennung.staffel(ms, vorige(serie, staffel)) if ms else []
     for f, m, funde in zip(da, ms, alle):
         lager.zeiten_merken(f['id'], funde)
         lager.tu('UPDATE folge SET dauer=? WHERE id=?', m['dauer'], f['id'])
@@ -423,7 +435,7 @@ def neuigkeiten():
     """Hoechstens alle 5 Minuten: gibt es in Jellyfin neue Folgen?"""
     if lager.wert('sofort') != '1' or time.time() - lage['geschaut'] < TAKT:
         return
-    lage['geschaut'] = time.time()
+    lage.update(geschaut=time.time(), text='fragt Jellyfin nach neuen Folgen')
     marke = jelly().marke()
     if marke != lager.wert('marke') or time.time() - int(lager.wert('abgleich', '0')) > 21600:
         abgleich()
@@ -443,7 +455,7 @@ def naechste():
 def schleife():
     regeln_pruefen()
     while True:
-        wecker.wait(10)
+        wecker.wait(3)
         wecker.clear()
         try:
             while auftraege:

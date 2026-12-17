@@ -8,7 +8,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 6                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 7                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -332,15 +332,20 @@ def intro(ms):
     return out
 
 
-def intro_nachsuchen(ms, funde):
-    """Folgen ohne Fund: das Intro der anderen auch weiter hinten suchen, manche Folge hat einen langen Vorlauf"""
+def intro_nachsuchen(ms, funde, davor=()):
+    """Folgen ohne Fund: das Intro der anderen auch weiter hinten suchen, manche Folge hat einen langen Vorlauf.
+    Fehlen in der Staffel sichere Vorlagen, helfen die letzten Folgen der vorigen Staffel (davor)."""
     vorlagen = [(m, f) for m, f in zip(ms, funde) if f and f[2] == SICHER]
+    fremd = 0
+    if len(vorlagen) < 3:
+        dazu = [(m, z['Intro']) for m, z in davor if 'Intro' in z][-4:]
+        fremd, vorlagen = len(dazu), vorlagen + dazu
     if len(vorlagen) < 2:
         return funde
     out = []
     for m, f in zip(ms, funde):
         treffer = []
-        if not f:
+        if not f or f[2] != SICHER:
             ganz = m['ton'][:int(min(2400, m['dauer'] * .7) / ITEM)].astype(np.uint32)
             for x, g in vorlagen[:5]:
                 stueck = x['ton'][int(g[0] / ITEM):int(g[1] / ITEM)].astype(np.uint32)
@@ -350,7 +355,7 @@ def intro_nachsuchen(ms, funde):
         mitte, n = haeufung([t[0] for t in treffer], 4)
         if n >= 2:
             nah = [t for t in treffer if abs(t[0] - mitte) <= 4]
-            f = (float(np.median([t[0] for t in nah])), float(np.median([t[1] for t in nah])), SICHER, 'gleiche Musik wie das Intro in %d anderen Folgen' % n)
+            f = (float(np.median([t[0] for t in nah])), float(np.median([t[1] for t in nah])), SICHER, 'gleiche Musik wie das Intro in %d anderen Folgen%s' % (n, ' (vorige Staffel)' if fremd else ''))
         out.append(f)
     return out
 
@@ -411,6 +416,16 @@ def intro_genau(ms, funde):
 
 
 # ---------------------------------------------------------------- Rueckblick
+def fuer_kartei(gut, weg):
+    """Welche Bilder einer Folge spaeter in einem Rueckblick vorkommen koennen"""
+    nimm = gut.copy()
+    nimm[:15 * FPS] = False
+    for s in weg:
+        if s:
+            nimm[int(s[0] * FPS):int(s[1] * FPS) + 1] = False
+    return nimm
+
+
 def merkmale(bilder):
     v = bilder[:, 2:12].reshape(len(bilder), -1).astype(np.float32)
     v -= v.mean(1, keepdims=True)
@@ -418,9 +433,12 @@ def merkmale(bilder):
     return v / (np.linalg.norm(v, axis=1, keepdims=True) + 1e-6), gut
 
 
-def rueckblick(ms, intros, abspaenne, gleich=.955, frueher=10):
+def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=10):
     """Bilder vom Anfang, die schon in frueheren Folgen der Staffel zu sehen waren"""
     out, kartei, anteile = [], [], []
+    for m, z in davor:
+        v, gut = merkmale(m['bilder'])
+        kartei.append(v[fuer_kartei(gut, (z.get('Intro'), z.get('Outro')))])
     for i, m in enumerate(ms):
         v, gut = merkmale(m['bilder'])
         grenze = 240
@@ -443,12 +461,7 @@ def rueckblick(ms, intros, abspaenne, gleich=.955, frueher=10):
         out.append(fund)
         anteile.append(anteil if fund else 0)
         # Vorspann, Intro und Abspann dieser Folge gehoeren nicht in die Kartei
-        nimm = gut.copy()
-        nimm[:15 * FPS] = False
-        for s in (intros[i], abspaenne[i]):
-            if s:
-                nimm[int(s[0] * FPS):int(s[1] * FPS) + 1] = False
-        kartei.append(v[nimm])
+        kartei.append(v[fuer_kartei(gut, (intros[i], abspaenne[i]))])
     # Serien schneiden ihre Rueckblicke meist gleich lang: passt die Laenge zu mehreren sicheren, ist es einer
     sicher = [f[1] for f in out if f and f[2] == SICHER]
     return [(f[0], f[1], SICHER, f[3] + ', passt zur Staffel') if f and f[2] == MITTEL and (
@@ -456,8 +469,14 @@ def rueckblick(ms, intros, abspaenne, gleich=.955, frueher=10):
             for f, q in zip(out, anteile)]
 
 
-def staffel(ms):
-    """Alle Folgen einer Staffel in richtiger Reihenfolge -> je Folge {art: (von, bis, sicherheit, grund)}"""
-    ab, inn = abspann(ms), intro_genau(ms, intro_nachsuchen(ms, intro(ms)))
-    rb = rueckblick(ms, inn, ab)
+def staffel(ms, davor=()):
+    """Alle Folgen einer Staffel in richtiger Reihenfolge -> je Folge {art: (von, bis, sicherheit, grund)}
+    davor: die letzten Folgen der vorigen Staffel als [(messung, {art: (von, bis)})], nur als Hilfe"""
+    ab, inn = abspann(ms), intro_nachsuchen(ms, intro(ms), davor)
+    reste = [m['dauer'] - z['Outro'][0] for m, z in davor if 'Outro' in z]
+    ab = [(a[0], a[1], SICHER, a[3] + ', wie in der vorigen Staffel') if a and a[2] == MITTEL and
+          sum(abs(m['dauer'] - a[0] - x) <= 10 for x in reste) >= 2 else a for m, a in zip(ms, ab)]
+    hilfe = [(m, z['Intro'] + (SICHER, '')) for m, z in davor if 'Intro' in z][-4:]
+    inn = intro_genau(ms + [m for m, _ in hilfe], inn + [f for _, f in hilfe])[:len(ms)]
+    rb = rueckblick(ms, inn, ab, davor)
     return [{k: v for k, v in (('Recap', r), ('Intro', t), ('Outro', a)) if v} for r, t, a in zip(rb, inn, ab)]
