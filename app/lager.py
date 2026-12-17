@@ -29,6 +29,7 @@ def start():
         CREATE INDEX IF NOT EXISTS fs ON folge(serie, staffel, nr);
         CREATE TABLE IF NOT EXISTS zeit(id TEXT, art TEXT, von REAL, bis REAL, sicher TEXT, grund TEXT, urteil TEXT DEFAULT '',
             ein_von REAL, ein_bis REAL, vorher TEXT, PRIMARY KEY(id, art));
+        CREATE TABLE IF NOT EXISTS entfernt(id TEXT, art TEXT, zeiten TEXT, PRIMARY KEY(id, art));
         CREATE TABLE IF NOT EXISTS bisher(id TEXT PRIMARY KEY, zeiten TEXT);''')
         if 'neu' not in [r[1] for r in db.execute('PRAGMA table_info(folge)')]:
             db.execute('ALTER TABLE folge ADD COLUMN neu INT DEFAULT 0')

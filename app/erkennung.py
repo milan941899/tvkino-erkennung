@@ -6,7 +6,7 @@ import threading
 
 import numpy as np
 
-REGELN = 4                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 5                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
 ITEM = 1365 / 11025        # Abstand zweier Werte im Ton-Abdruck in Sekunden
@@ -319,6 +319,29 @@ def intro(ms):
     return out
 
 
+def intro_nachsuchen(ms, funde):
+    """Folgen ohne Fund: das Intro der anderen auch weiter hinten suchen, manche Folge hat einen langen Vorlauf"""
+    vorlagen = [(m, f) for m, f in zip(ms, funde) if f and f[2] == SICHER]
+    if len(vorlagen) < 2:
+        return funde
+    out = []
+    for m, f in zip(ms, funde):
+        treffer = []
+        if not f:
+            ganz = m['ton'][:int(min(2400, m['dauer'] * .7) / ITEM)].astype(np.uint32)
+            for x, g in vorlagen[:5]:
+                stueck = x['ton'][int(g[0] / ITEM):int(g[1] / ITEM)].astype(np.uint32)
+                a, l = gemeinsam(ganz, stueck, max(8, .6 * (g[1] - g[0])))
+                if l:
+                    treffer.append((a, a + l))
+        mitte, n = haeufung([t[0] for t in treffer], 4)
+        if n >= 2:
+            nah = [t for t in treffer if abs(t[0] - mitte) <= 4]
+            f = (float(np.median([t[0] for t in nah])), float(np.median([t[1] for t in nah])), SICHER, 'gleiche Musik wie das Intro in %d anderen Folgen' % n)
+        out.append(f)
+    return out
+
+
 def intro_genau(ms, funde):
     """Die Musik findet das Intro, die Bilder seine genauen Grenzen: gleiche Bilder in anderen Folgen, sonst der Schnitt auf Schwarz"""
     werte = [merkmale(m['bilder']) if f else None for m, f in zip(ms, funde)]
@@ -343,8 +366,12 @@ def intro_genau(ms, funde):
         schwarz = ms[i]['bilder'][ab:ab + n].reshape(-1, 336).max(1) < 12
         strecken = laeufe(best > .93, 6 * FPS)
         lang = max(strecken, key=lambda s: s[1] - s[0]) if strecken else (0, 0)
+        tafel = (ms[i]['bilder'][ab:ab + n].reshape(-1, 336) < 14).mean(1) > .9  # schwarz, hoechstens mit etwas Schrift
         a, b = lang
         if b - a >= 8 * FPS:
+            weit = 8 if tafel[a:b].mean() > .7 else 3
+            while b < len(tafel) and tafel[b] and b - lang[1] < weit * FPS:
+                b += 1
             while a > 0 and schwarz[a - 1] and lang[0] - a < 3 * FPS:
                 a -= 1
             neu = (ab + a) / FPS, (ab + b) / FPS
@@ -356,7 +383,15 @@ def intro_genau(ms, funde):
         k, e = int(von * FPS), int(min(von + 8, bis - 3) * FPS)
         while k < e and not dunkel[k:k + 2 * FPS].all():
             k += 1
-        out.append((max(von, k / FPS), bis, f[2], f[3]) if k < e else f)
+        von = max(von, k / FPS) if k < e else von
+        z = int(bis * FPS)
+        if dunkel[int(von * FPS):z].mean() > .7:  # reine Titeltafel: bis genau zur naechsten Szene
+            while z > 0 and not dunkel[z - 1] and bis * FPS - z < 4 * FPS:
+                z -= 1
+            while z < len(dunkel) and dunkel[z] and z - bis * FPS < 5 * FPS:
+                z += 1
+            bis = z / FPS
+        out.append((von, bis, f[2], f[3]))
     return out
 
 
@@ -370,7 +405,7 @@ def merkmale(bilder):
 
 def rueckblick(ms, intros, abspaenne, gleich=.955, frueher=10):
     """Bilder vom Anfang, die schon in frueheren Folgen der Staffel zu sehen waren"""
-    out, kartei = [], []
+    out, kartei, anteile = [], [], []
     for i, m in enumerate(ms):
         v, gut = merkmale(m['bilder'])
         grenze = 240
@@ -391,6 +426,7 @@ def rueckblick(ms, intros, abspaenne, gleich=.955, frueher=10):
                 fund = (0.0, bis / FPS, SICHER if anteil >= .75 and bis - von >= 15 * FPS else MITTEL,
                         '%d %% der Bilder aus früheren Folgen' % round(100 * anteil))
         out.append(fund)
+        anteile.append(anteil if fund else 0)
         # Vorspann, Intro und Abspann dieser Folge gehoeren nicht in die Kartei
         nimm = gut.copy()
         nimm[:15 * FPS] = False
@@ -400,12 +436,13 @@ def rueckblick(ms, intros, abspaenne, gleich=.955, frueher=10):
         kartei.append(v[nimm])
     # Serien schneiden ihre Rueckblicke meist gleich lang: passt die Laenge zu mehreren sicheren, ist es einer
     sicher = [f[1] for f in out if f and f[2] == SICHER]
-    return [(f[0], f[1], SICHER, f[3] + ', Länge wie in der Staffel') if f and f[2] == MITTEL and sum(abs(f[1] - x) <= 12 for x in sicher) >= 2
-            else f for f in out]
+    return [(f[0], f[1], SICHER, f[3] + ', passt zur Staffel') if f and f[2] == MITTEL and (
+        sum(abs(f[1] - x) <= 12 for x in sicher) >= 2 or (q >= .55 and len(sicher) >= 2 and f[1] <= max(sicher) + 15)) else f
+            for f, q in zip(out, anteile)]
 
 
 def staffel(ms):
     """Alle Folgen einer Staffel in richtiger Reihenfolge -> je Folge {art: (von, bis, sicherheit, grund)}"""
-    ab, inn = abspann(ms), intro_genau(ms, intro(ms))
+    ab, inn = abspann(ms), intro_genau(ms, intro_nachsuchen(ms, intro(ms)))
     rb = rueckblick(ms, inn, ab)
     return [{k: v for k, v in (('Recap', r), ('Intro', t), ('Outro', a)) if v} for r, t, a in zip(rb, inn, ab)]

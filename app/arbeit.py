@@ -239,7 +239,7 @@ def pruefe_staffel(j, serie, staffel, selbst):
     protokoll.schreib('%s: %d Folgen verglichen in %.0f s' % (name, len(da), time.time() - beginn))
     funde_melden(name, da, ms, alle)
     gut = 0
-    if selbst:
+    if selbst or lager.wert('sofort') == '1':
         lage['text'] = name + ': sichere Zeiten werden eingetragen'
         for f in da:
             for z in lager.lies("SELECT * FROM zeit WHERE id=? AND urteil!='falsch' AND (sicher='sicher' OR urteil='passt')", f['id']):
@@ -249,6 +249,7 @@ def pruefe_staffel(j, serie, staffel, selbst):
                     if f['id'] not in frisch and not j.zeiten(z['id']).get(z['art']):
                         continue  # in Jellyfin geloescht, das soll so bleiben
                 gut += eintragen(j, z, vorsichtig=True) is True
+            aufraeumen(j, f, name)
         protokoll.schreib('%s: %d Zeiten eingetragen' % (name, gut))
     lager.tu('UPDATE folge SET neu=0 WHERE serie=? AND staffel=?', serie, staffel)
     return True
@@ -290,7 +291,30 @@ def staffel_eintragen(serie, staffel, ersetzen=False):
     return gut, gelassen, fraglich
 
 
+def aufraeumen(j, f, name):
+    """Automatischen Rueckblick aus Jellyfin nehmen, wenn mitten darin das sicher erkannte Intro liegt: den gibt es dann nicht"""
+    z = {x['art']: x for x in lager.lies('SELECT * FROM zeit WHERE id=?', f['id'])}
+    intro = z.get('Intro')
+    if 'Recap' in z or not intro or intro['sicher'] != 'sicher' or intro['urteil'] == 'falsch':
+        return
+    falsch = [a for a in j.zeiten(f['id']).get('Recap', []) if a[0] < intro['von'] and a[1] > intro['bis']]
+    hand = j.von_hand(f['id']) if falsch else None
+    if not falsch or hand is None or hand.get('Recap'):
+        return
+    lager.tu('INSERT OR REPLACE INTO entfernt VALUES(?,?,?)', f['id'], 'Recap', json.dumps([a[:2] for a in falsch]))
+    for a in falsch:
+        j.entfernen(f['id'], 'Recap', a[2])
+    lager.bisher(f['id'], j.zeiten(f['id']))
+    protokoll.schreib('%s E%02d: falscher Rückblick %s aus Jellyfin entfernt, das Intro liegt mittendrin' % (name, f['nr'], spanne(falsch[0])))
+
+
 def zuruecknehmen(serie, staffel):
+    for x in lager.lies('SELECT e.* FROM entfernt e JOIN folge f ON f.id=e.id WHERE f.serie=? AND f.staffel=?', serie, staffel):
+        j = jelly()
+        for k, (von, bis) in enumerate(json.loads(x['zeiten'])):
+            j.setzen(x['id'], x['art'], von, bis, dazu=k > 0)
+        lager.tu('DELETE FROM entfernt WHERE id=? AND art=?', x['id'], x['art'])
+        lager.bisher(x['id'], j.zeiten(x['id']))
     return zurueck(lager.lies('SELECT z.* FROM zeit z JOIN folge f ON f.id=z.id WHERE f.serie=? AND f.staffel=? AND z.ein_von IS NOT NULL',
                               serie, staffel))
 
