@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import arbeit
 import lager
+import ablage
 import protokoll
 import update
 from jellyfin import Fehler, Jellyfin
@@ -281,5 +282,6 @@ if __name__ == '__main__':
     threading.Thread(target=updates, daemon=True).start()
     lager.start()
     threading.Thread(target=arbeit.schleife, daemon=True).start()
+    ablage.starten(update.VERSION)
     protokoll.schreib('Version %d gestartet' % update.VERSION)
     ThreadingHTTPServer(('0.0.0.0', int(os.environ.get('PORT', '8098'))), Seite).serve_forever()
