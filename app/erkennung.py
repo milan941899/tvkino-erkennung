@@ -9,7 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 20                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 21                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -257,6 +257,28 @@ def kuerzen(m, b, rest):
     return m['ab'] + i / FPS
 
 
+def schrift_davor(m, t, luecke=2):
+    """Vor den gleichen Schlussbildern laeuft oft schon Schrift auf Schwarz (Regie, Buch, Darsteller):
+    so weit zurueckgehen, wie es farblos und fast schwarz bleibt, und dort beginnen, wo es eindeutig Schrift oder Schwarz ist"""
+    if not len(m['werte']):
+        return t
+    dunkel, hell, bunt = m['werte'].T
+    schwarz = (dunkel > .99) & (hell < .0001)
+    streng = (dunkel > .9) & (bunt < 1.5) & (hell < .05) | schwarz
+    locker = (dunkel > .85) & (bunt < 2) & (hell < .06) | schwarz
+    k = min(int(round((t - m['ab']) * FPS)), len(dunkel))
+    i, g = k, 0
+    for j in range(k - 1, -1, -1):
+        g = 0 if locker[j] else g + 1
+        if g > luecke * FPS:
+            break
+        if locker[j]:
+            i = j
+    while i < k and not streng[i]:
+        i += 1
+    return m['ab'] + i / FPS
+
+
 def schwarz_davor(m, t, hoechstens=10):
     """Nach einer dunklen Szene wird es erst ganz schwarz, die Schrift kommt Sekunden spaeter: schon das Schwarz gehoert zum
     Abspann. Rueckgabe: Beginn der reinen Schwarzflaeche direkt vor der Schrift, sonst t unveraendert"""
@@ -437,7 +459,10 @@ def abspann(ms):
         if sum(1 for w in wand if w and w[1] - w[0] >= 30) >= 3:
             for i, (m, a, w) in enumerate(zip(ms, out, wand)):
                 if w and w[1] - w[0] >= 20 and (a is None or a[2] != SICHER):
-                    out[i] = (schwarz_davor(m, w[0]), ende_von(m, w[1]) if w[1] > m['dauer'] - 3 else w[1],
+                    schluss = ende_von(m, w[1]) if w[1] > m['dauer'] - 3 else w[1]
+                    if a and a[0] < w[1] < a[1]:
+                        schluss = a[1]  # die eigene Erkennung sieht den Abspann noch weiterlaufen
+                    out[i] = (schwarz_davor(m, schrift_davor(m, w[0])), schluss,
                               SICHER if w[1] - w[0] >= 30 else MITTEL, 'gleiche Bilder am Schluss wie in der Staffel')
     # Ohne Schrift auf Schwarz (z. B. Zeichentrick): liegt der Beginn in der Staffel immer gleich weit vor dem Ende, passt er
     halb = [m['dauer'] - a[0] for m, a in zip(ms, out) if a and a[2] == MITTEL]
