@@ -20,10 +20,19 @@ TAKT = 600            # Sekunden zwischen zwei Durchgaengen
 PROBLEM = re.compile(r'(?:fehlt bei|nicht sicher bei|fällt auf|unklar: \d+ \(\w+|Bilder für Jellyfin: \d+ \(\w+|nur Jellyfin bei \d+ \() E(\d+)')
 
 
+def lesbar(pfad, ordner=False):
+    """Fuer die Netzwerkfreigabe lesbar machen; der Einstellungsordner selbst bleibt fuer andere nur durchquerbar"""
+    try:
+        os.chmod(pfad, 0o755 if ordner else 0o644)
+    except OSError:
+        pass
+
+
 def schreiben(name, text):
     tmp = os.path.join(ZIEL, '.' + name)
     with open(tmp, 'w', encoding='utf-8') as h:
         h.write(text)
+    lesbar(tmp)
     os.replace(tmp, os.path.join(ZIEL, name))
 
 
@@ -70,11 +79,18 @@ def packen(serie, staffel, grund, pfad):
                                     '-f', 'mjpeg', 'pipe:1'], timeout=300, capture_output=True)
                 if r.stdout:
                     z.writestr('%s-E%02d-ab%d-alle%ds.jpg' % (name, bsp['nr'], ab, takt), r.stdout)
+    lesbar(tmp)
     os.replace(tmp, pfad)
 
 
 def durchgang(version):
     os.makedirs(MESS, exist_ok=True)
+    try:
+        os.chmod(lager.ORDNER, os.stat(lager.ORDNER).st_mode & 0o7777 | 0o711)  # nur durchqueren, nicht auflisten
+    except OSError:
+        pass
+    lesbar(ZIEL, True)
+    lesbar(MESS, True)
     kopf = protokoll.kopf(version)
     schreiben('auffaellig.txt', '\n'.join(kopf + protokoll.auffaelliges()) + '\n')
     schreiben('vergleich.txt', '\n'.join(kopf + protokoll.vergleich()) + '\n')
