@@ -9,7 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 19                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 20                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -335,6 +335,31 @@ def benannt(ms, art, fertig):
     return out
 
 
+def gleiche_schlussbilder(ms, luecke=4):
+    """Je Folge die laengste Strecke am Schluss, deren Bilder auch am Schluss von mindestens zwei anderen Folgen vorkommen:
+    (Beginn, Ende) in Sekunden oder None"""
+    teile = []
+    for m in ms:
+        n = min(ENDE * FPS, len(m['bilder']))
+        b = m['bilder'][len(m['bilder']) - n:]
+        v = b[:, 2:12].reshape(n, -1).astype(np.float32)
+        gut = v.std(1) > 4
+        v -= v.mean(1, keepdims=True)
+        teile.append((v / (np.linalg.norm(v, axis=1, keepdims=True) + 1e-6), gut, len(m['bilder']) - n))
+    out = []
+    for i, (v, gut, ab) in enumerate(teile):
+        treffer = np.zeros(len(v), int)
+        for j, (w, h, _) in enumerate(teile):
+            if j != i and h.any():
+                treffer += ((v @ w[h].T).max(1) > .95) & gut
+        best = None
+        for von, bis in laeufe(treffer >= 2, luecke * FPS):
+            if not best or bis - von > best[1] - best[0]:
+                best = (von, bis)
+        out.append(((ab + best[0]) / FPS, (ab + best[1]) / FPS) if best and best[1] - best[0] >= 10 * FPS else None)
+    return out
+
+
 def haeufung(werte, breite):
     """Mitte der groessten Gruppe aehnlicher Werte und ihre Groesse"""
     if not werte:
@@ -406,6 +431,14 @@ def abspann(ms):
             out.append((t[0], m['dauer'], SICHER if passt else MITTEL if t[2] >= 2 else UNSICHER, 'gleiche Musik am Schluss'))
         else:
             out.append(None)
+    # Abspann auf einem festen Hintergrund (z. B. Banshee: Schrift auf einer Holzwand): in der Staffel immer dieselben Bilder
+    if any(a is None or a[2] != SICHER for a in out):
+        wand = gleiche_schlussbilder(ms)
+        if sum(1 for w in wand if w and w[1] - w[0] >= 30) >= 3:
+            for i, (m, a, w) in enumerate(zip(ms, out, wand)):
+                if w and w[1] - w[0] >= 20 and (a is None or a[2] != SICHER):
+                    out[i] = (schwarz_davor(m, w[0]), ende_von(m, w[1]) if w[1] > m['dauer'] - 3 else w[1],
+                              SICHER if w[1] - w[0] >= 30 else MITTEL, 'gleiche Bilder am Schluss wie in der Staffel')
     # Ohne Schrift auf Schwarz (z. B. Zeichentrick): liegt der Beginn in der Staffel immer gleich weit vor dem Ende, passt er
     halb = [m['dauer'] - a[0] for m, a in zip(ms, out) if a and a[2] == MITTEL]
     mitte, n = haeufung(halb, 5)
