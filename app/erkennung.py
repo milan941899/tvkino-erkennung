@@ -9,7 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 21                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 22                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -734,6 +734,8 @@ def rueckblick_tafel(m, v, gut, kartei, weg):
     for a, c in laeufe(schwarz, 1):
         if c - a < 2 or not start + 10 * FPS <= a <= 300 * FPS or gut[start:a].sum() < 20 or gut[c:c + 50 * FPS].sum() < 10 * FPS:
             continue
+        if langes_loch(bekannt, a, start):
+            continue
         davor, nah = bekannt[start:a].sum() / gut[start:a].sum(), bekannt[max(start, a - 25 * FPS):a].mean()
         danach = bekannt[c:c + 50 * FPS].sum() / gut[c:c + 50 * FPS].sum()
         if nah >= .1 and bekannt[start:start + 25 * FPS].any() and (best is None or davor - danach > best[1] - best[2]):
@@ -779,6 +781,52 @@ def texttafel(ms, out, tafeln, bekannte):
     return neu
 
 
+def anderswo(v, gut, kartei):
+    """Die Kartei ohne Dateien, die dieselbe Folge zeigen: manche liegt doppelt da, einmal auch in der vorigen Staffel gezaehlt
+    (z. B. Body of Proof). Sonst saehe jede Szene wie ein Rueckblick aus."""
+    probe = np.arange(300 * FPS, min(len(v), 1500 * FPS), 5 * FPS)
+    probe = probe[gut[probe]]
+    if len(probe) < 40:
+        return kartei
+    return [w for w in kartei if not len(w) or ((v[probe] @ w.T).max(1) > .955).mean() < .4]
+
+
+def langes_loch(bekannt, a, start, mind=45):
+    """Lange kommt nichts Bekanntes und dann nur noch wenig: dort war der Rueckblick schon zu Ende"""
+    idx = start + np.where(bekannt[start:a])[0]
+    for k in np.where(np.diff(idx) >= mind * FPS)[0]:
+        if len(idx) - k - 1 < .25 * len(idx):
+            return True
+    return False
+
+
+def deutliches_ende(f, v, gut, kartei, intro):
+    """Bis zum Ende viele bekannte Bilder, in der Minute danach (hinter dem Intro) praktisch keine mehr"""
+    a = int(f[1] * FPS)
+    b = int(intro[1] * FPS) if intro and -3 <= intro[0] - f[1] <= 10 else a
+    teile = []
+    for x, y in ((3 * FPS, a), (b + 2 * FPS, b + 62 * FPS)):
+        if gut[x:y].sum() < 10 * FPS:
+            return False
+        t = np.zeros(len(v[x:y]), bool)
+        for w in kartei:
+            if len(w):
+                t |= (v[x:y] @ w.T).max(1) > .955
+        teile.append((t & gut[x:y]).sum() / gut[x:y].sum())
+    return bool(teile[0] >= .3 and teile[1] <= .03)
+
+
+def aufwerten(out, intros, deutlich):
+    """Einzeln waeren diese Rueckblicke nur wahrscheinlich, aber die ganze Staffel macht es gleich"""
+    def vor_intro(f, t):
+        return bool(f and t and t[2] == SICHER and t[1] - t[0] >= 20 and -3 <= t[0] - f[1] <= 10)
+    passt = [vor_intro(f, t) for f, t in zip(out, intros)]
+    for liste, wort in ((passt, ', endet wie in der Staffel direkt vor dem Intro'), (deutlich, ', danach keine mehr, wie in der Staffel')):
+        if sum(liste) >= 4 and sum(liste) >= .5 * len(out):
+            out = [f[:2] + (SICHER, f[3] + wort) if f and f[2] == MITTEL and w else f for f, w in zip(out, liste)]
+    return out
+
+
 def tafeln_werten(out, tafeln):
     sicher = [t[0] for t in tafeln if t and t[1] - t[2] >= .25 and t[2] <= .1 and t[3] >= 24]
     neu = []
@@ -794,7 +842,7 @@ def tafeln_werten(out, tafeln):
 
 def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=99):
     """Bilder vom Anfang, die schon in frueheren Folgen der Staffel zu sehen waren"""
-    out, kartei, anteile, quoten, tafeln, bekannte = [], [], [], [], [], []
+    out, kartei, anteile, quoten, tafeln, bekannte, stellen = [], [], [], [], [], [], []
     for m, z in davor:
         v, gut = merkmale(m['bilder'])
         kartei.append(v[fuer_kartei(gut, (z.get('Intro'), z.get('Outro')))])
@@ -805,7 +853,8 @@ def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=99):
             grenze = min(grenze, intros[i][0])
         n = int(grenze * FPS)
         treffer = np.zeros(min(n, len(v)), bool)
-        for w in kartei[-frueher:]:
+        fremde = anderswo(v, gut, kartei[-frueher:])
+        for w in fremde:
             treffer |= (v[:n] @ w.T).max(1) > gleich
         treffer &= gut[:n]
         treffer[:3 * FPS] = False
@@ -821,18 +870,20 @@ def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=99):
                         '%d %% der Bilder aus früheren Folgen' % round(100 * anteil))
         out.append(fund)
         anteile.append(anteil if fund else 0)
-        tafel, b = rueckblick_tafel(m, v, gut, kartei[-frueher:], [s for s in (intros[i],) if s])
+        tafel, b = rueckblick_tafel(m, v, gut, fremde, [s for s in (intros[i],) if s])
         tafeln.append(tafel)
         bekannte.append(b)
+        stellen.append((v[:400 * FPS], gut[:400 * FPS], fremde))
         ab15 = slice(15 * FPS, 60 * FPS)
         quoten.append(float(treffer[ab15].sum() / gut[ab15].sum()) if kartei and len(treffer) >= 60 * FPS and gut[ab15].sum() > 20 * FPS else None)
         # Vorspann, Intro und Abspann dieser Folge gehoeren nicht in die Kartei
         kartei.append(v[fuer_kartei(gut, (intros[i], abspaenne[i]))])
     out = texttafel(ms, tafeln_werten(out, tafeln), tafeln, bekannte)
+    out = aufwerten(out, intros, [bool(f) and deutliches_ende(f, *s, t) for f, s, t in zip(out, stellen, intros)])
     # Serien schneiden ihre Rueckblicke meist gleich lang: passt die Laenge zu mehreren sicheren, ist es einer
     sicher = [f[1] for f in out if f and f[2] == SICHER]
     return [(f[0], f[1], SICHER, f[3] + ', passt zur Staffel') if f and f[2] == MITTEL and (
-        sum(abs(f[1] - x) <= 12 for x in sicher) >= 2 or (q >= .55 and len(sicher) >= 2 and f[1] <= max(sicher) + 15)) else f
+        sum(abs(f[1] - x) <= 12 for x in sicher) >= max(2, .15 * len(ms)) or (q >= .55 and len(sicher) >= 2 and f[1] <= max(sicher) + 15)) else f
             for f, q in zip(out, anteile)], quoten
 
 
