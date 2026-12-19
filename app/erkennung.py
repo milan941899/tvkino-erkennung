@@ -9,7 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 22                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 23                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -382,6 +382,41 @@ def gleiche_schlussbilder(ms, luecke=4):
     return out
 
 
+def kleines_bild(ms):
+    """Abspann neben verkleinertem Bild (z. B. Shameless): oben links laeuft die Szene klein weiter, rechts daneben ist
+    alles schwarz, darunter steht die Schrift. Je Folge die laengste solche Strecke kurz vor dem Ende: (Beginn, Ende) oder None"""
+    out = []
+    for m in ms:
+        n = min(ENDE * FPS, len(m['bilder']))
+        ab = len(m['bilder']) - n
+        b = m['bilder'][ab:].astype(np.int16)
+        best = None
+        for rand, bild in ((slice(17, 24), slice(0, 16)), (slice(0, 7), slice(8, 24))):
+            r = b[:, :10, rand]
+            c = (r.mean((1, 2)) < 8) & (r.max((1, 2)) < 70) & (b[:, :10, bild].reshape(n, -1).std(1) > 15)
+            for von, bis in laeufe(c, 3 * FPS):
+                t = ((ab + von) / FPS, (ab + bis) / FPS)
+                if t[1] - t[0] >= 20 and t[1] >= m['dauer'] - 90 and (not best or t[1] - t[0] > best[1] - best[0]):
+                    best = t
+        out.append(best)
+    return out
+
+
+def karten_davor(m, t, hoechstens=45, luecke=15):
+    """Vor dem verkleinerten Bild kommen oft schon einzelne Schrifttafeln zwischen den letzten Szenen: zur ersten zurueck"""
+    if not len(m['werte']):
+        return t
+    dunkel, hell, bunt = m['werte'].T
+    tafel = (dunkel > .9) & (bunt < 1.5) & (hell < .05) & (hell > .0008)
+    k = min(int(round((t - m['ab']) * FPS)), len(dunkel))
+    i, j = k, k - 1
+    while j >= 0 and k - j <= hoechstens * FPS and i - j <= luecke * FPS:
+        if tafel[j]:
+            i = j
+        j -= 1
+    return m['ab'] + i / FPS
+
+
 def haeufung(werte, breite):
     """Mitte der groessten Gruppe aehnlicher Werte und ihre Groesse"""
     if not werte:
@@ -464,6 +499,18 @@ def abspann(ms):
                         schluss = a[1]  # die eigene Erkennung sieht den Abspann noch weiterlaufen
                     out[i] = (schwarz_davor(m, schrift_davor(m, w[0])), schluss,
                               SICHER if w[1] - w[0] >= 30 else MITTEL, 'gleiche Bilder am Schluss wie in der Staffel')
+    # Abspann neben verkleinertem Bild: in der Staffel immer gleich, also sicher
+    if any(a is None or a[2] != SICHER for a in out):
+        klein = kleines_bild(ms)
+        if sum(1 for k in klein if k) >= max(3, .5 * len(ms)):
+            for i, (m, a, k) in enumerate(zip(ms, out, klein)):
+                if not k:
+                    continue
+                schluss = m['dauer'] if m['dauer'] - k[1] <= 90 else k[1]
+                if a is None or a[2] != SICHER:
+                    out[i] = (schwarz_davor(m, karten_davor(m, k[0])), schluss, SICHER, 'Abspann neben verkleinertem Bild, wie in der Staffel')
+                elif a[1] < schluss and k[0] - a[1] <= 20 and a[0] < k[0]:
+                    out[i] = (a[0], schluss) + tuple(a[2:])  # danach laeuft er neben dem verkleinerten Bild weiter
     # Ohne Schrift auf Schwarz (z. B. Zeichentrick): liegt der Beginn in der Staffel immer gleich weit vor dem Ende, passt er
     halb = [m['dauer'] - a[0] for m, a in zip(ms, out) if a and a[2] == MITTEL]
     mitte, n = haeufung(halb, 5)
