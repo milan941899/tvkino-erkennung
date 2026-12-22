@@ -9,7 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 26                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 27                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -1283,6 +1283,38 @@ def schiedsrichter(m, art, wir, jf, vorlagen):
     return ('wir' if a <= b else 'jellyfin'), min(a, b) < .6 * max(a, b) and abs(a - b) >= 1.5 and min(a, b) < 15
 
 
+def nur_tafeln(m, a, b):
+    """Zwischen a und b nur Schwarz oder Tafeln, und bei a endet die Szene: wer erst bei b beginnt, laesst den Anfang weg"""
+    bild = m['bilder']
+    zwischen, davor = tafeln(bild[int((a + 1) * FPS):int(b * FPS)])[0], tafeln(bild[max(0, int((a - 6) * FPS)):int((a - .5) * FPS)])[0]
+    return bool(len(zwischen) and len(davor) and zwischen.mean() >= .9 and davor.mean() <= .5 and bildwechsel(bild, int(a * FPS)))
+
+
+def gleicher_schluss(ms, i, a, b):
+    """Sind die Bilder von a bis b in mindestens zwei anderen Folgen gleich weit vor dem Ende dieselben, und das schon ab a?
+    Dann laeuft dort der Abspann, auch wenn seine Schrift ueber Bildern steht (Downhill Skiers)"""
+    def teil(m, rest, n):
+        k = int((m['dauer'] - rest) * FPS)
+        return merkmale(m['bilder'][k:k + n]) if 0 <= k < len(m['bilder']) and n > 0 else (np.zeros((0, 240), np.float32), np.zeros(0, bool))
+    m, rest, n = ms[i], ms[i]['dauer'] - a, int((b - a) * FPS)
+    v, gut = teil(m, rest, n)
+    if not len(v):
+        return False
+    folgen = 0
+    for j, x in enumerate(ms):
+        if j == i:
+            continue
+        best = np.zeros(len(v), bool)
+        for d in range(-2 * FPS, 2 * FPS + 1):
+            w, g = teil(x, rest - d / FPS, n)
+            if len(w) == len(v):
+                t = ((v * w).sum(1) > .93) & gut & g
+                best = t if t.sum() > best.sum() else best
+        anfang = slice(0, 15 * FPS)
+        folgen += bool(best.sum() >= max(5 * FPS, .3 * gut.sum()) and best[anfang].sum() >= .35 * max(FPS * 4, gut[anfang].sum()))
+    return folgen >= 2
+
+
 def umschliesst(wir, jf):
     """Jellyfins Intro ist deutlich laenger als unseres, enthaelt es und unseres ist nicht durch gleiche Bilder belegt"""
     return not re.search('gleiche Bilder in (?!1\\b)', wir[3]) and jf[0] <= wir[0] + 2 and jf[1] >= wir[1] - 5 and jf[1] - jf[0] >= wir[1] - wir[0] + 5
@@ -1321,7 +1353,7 @@ def zweite_meinung(ms, funde, jf):
     laenge, n = haeufung(ganz, 4) if ganz else (0, 0)
     laenger = laenge if n >= 4 and n >= .6 * len(ganz) and laenge <= 150 else 0
     out = []
-    for m, x, j in zip(ms, funde, jf):
+    for i, (m, x, j) in enumerate(zip(ms, funde, jf)):
         neu = dict(x)
         for art, (von, bis) in j.items():
             wir = x.get(art)
@@ -1340,6 +1372,12 @@ def zweite_meinung(ms, funde, jf):
                     if art == 'Outro' and m['dauer'] - min(von, wir[0]) <= 600 and schrift_laeuft(m, min(von, wir[0]), max(von, wir[0])):
                         neu[art] = (wir[0], wir[1], SICHER, wir[3] + ', bei Jellyfin läuft schon Schrift') if wir[0] < von else (
                             von, min(bis, m.get('angabe', m['dauer'])), SICHER, 'Zeit von Jellyfin, bei uns läuft schon Schrift', tuple(wir[:2]))
+                        continue
+                    if art == 'Outro' and wir[0] < von and wir[2] == SICHER and nur_tafeln(m, wir[0], von):
+                        neu[art] = (wir[0], wir[1], SICHER, wir[3] + ', bei Jellyfin fehlt der Anfang')
+                        continue
+                    if art == 'Outro' and von < wir[0] and wir[0] - von <= 240 and gleicher_schluss(ms, i, von, wir[0]):
+                        neu[art] = (von, min(bis, m.get('angabe', m['dauer'])), SICHER, 'Zeit von Jellyfin, die Bilder ab dort sind in der Staffel gleich', tuple(wir[:2]))
                         continue
                     d = (von - wir[0], 0 if art == 'Outro' else bis - wir[1])
                     if wir[2] == SICHER and sum(abs(d[0] - a) <= 2 + .12 * abs(d[0]) and abs(d[1] - b) <= 2 for a, b in weg.get(art, [])) >= 5:
