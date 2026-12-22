@@ -9,7 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 24                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 25                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -1112,7 +1112,7 @@ def bis_schwarz(m, t, hoechstens=20):
 def staffel(ms, davor=()):
     """Alle Folgen einer Staffel in richtiger Reihenfolge -> je Folge {art: (von, bis, sicherheit, grund)}
     davor: die letzten Folgen der vorigen Staffel als [(messung, {art: (von, bis)})], nur als Hilfe"""
-    ab = benannt(ms, 'Outro', abspann(ms))
+    ab = benannt(ms, 'Outro', vor_tafeln(ms, abspann(ms)))
     erst = intro_pruefen(ms, intro_genau(ms, intro(ms)))  # nur belegte Intros taugen als Vorlage
     inn = intro_nachsuchen(ms, erst, davor)
     reste = [m['dauer'] - z['Outro'][0] for m, z in davor if 'Outro' in z]
@@ -1141,6 +1141,73 @@ def staffel(ms, davor=()):
     # quote: Anteil der Bilder vom Anfang, die es frueher schon gab (None = nicht zu sagen)
     ab = [(a[0], m.get('angabe', m['dauer'])) + tuple(a[2:]) if a and a[1] >= m['dauer'] - 1 else a for m, a in zip(ms, ab)]
     return [dict({k: v for k, v in (('Recap', r), ('Intro', t), ('Outro', a)) if v}, quote=q, deckt=d) for r, t, a, q, d in zip(rb, fest, ab, quoten, deckt)]
+
+
+# ---------------------------------------------------------------- Schrift auf gleichmaessigem Grund, ohne Vorlagen aus der Staffel
+def tafeln(b, streng=True):
+    """Je Bild: (gleichmaessiger dunkler Grund, darauf Schrift). Jede Zeile zaehlt gegen ihren eigenen Rand, denn das Verkleinern
+    macht aus Schwarz oben 3 und unten 0. Der Grund darf auch grau sein (Chicago Fire: Schwarz ist dort 16). Dunkle Szenen
+    haben nie ueberall denselben Grund. streng=False: auch leicht verlaufender Grund (Harrow)"""
+    if not len(b):
+        return np.zeros(0, bool), np.zeros(0, bool)
+    b, spiel = b.astype(int), 1 if streng else 4
+    rand = b[:, :, [0, 1, 22, 23]]
+    grund = np.sort(rand, 2)[:, :, 1:3].mean(2)
+    glatt = (abs(b - grund[:, :, None]) <= spiel).mean((1, 2))
+    aussen = (abs(rand - grund[:, :, None]) <= spiel).mean((1, 2))
+    tafel = (glatt >= .5) & (aussen >= .95) & (grund.max(1) <= 60) & (np.ptp(grund, axis=1) <= 6 + spiel)
+    return tafel, tafel & ((b - grund[:, :, None]).max((1, 2)) > 8)
+
+
+def bildwechsel(b, i):
+    """Wechselt um Bild i herum die Einstellung? Sonst ist die Tafel nur eine ruhige dunkle Szene, die schon laenger laeuft"""
+    x, y = b[max(0, i - 4)].astype(float).ravel(), b[min(len(b) - 1, i + 3)].astype(float).ravel()
+    return bool(x.std() < 2 or y.std() < 1 or np.corrcoef(x, y)[0, 1] < .7)
+
+
+def schrift_laeuft(m, a, b, streng=True, gleich=.75):
+    """Laeuft zwischen a und b schon der Abspann? Durchgehend Tafeln, und die Schrift darauf wechselt. Bleibt sie gleich, ist es
+    eher ein ruhiges Schlussbild (Gesicht im Dunkeln) oder nur der Titel. Grosse helle Flaechen sind keine Schrift"""
+    teil = m['bilder'][int((a + 1) * FPS):max(int((a + 1) * FPS) + 1, int(b * FPS))]
+    tafel, schrift = tafeln(teil, streng)
+    if not len(tafel) or tafel.mean() < .9 or schrift.mean() < .25 or schrift.sum() < 2 * FPS or not bildwechsel(m['bilder'], int(a * FPS)):
+        return False
+    text = teil[schrift].reshape(-1, 336).astype(float)
+    hell = text.max(1)
+    if np.median(hell) > 130:
+        return False
+    text = text[hell >= .6 * np.median(hell)]  # beim Ausblenden wird jedes Bild anders
+    v = text - text.mean(1, keepdims=True)
+    v /= np.maximum(1e-9, np.linalg.norm(v, axis=1, keepdims=True))
+    return bool((v @ v[len(v) // 2] < gleich).sum() >= (2 if streng else 1) * FPS)
+
+
+def tafel_beginn(m, t, streng=True, gleich=.7, weit=150):
+    """Von t rueckwaerts bis dorthin, wo die durchgehenden Tafeln beginnen. None, wenn davor keine Schrift laeuft"""
+    i, a = int(t * FPS), max(0, int((t - weit) * FPS))
+    tafel, _ = tafeln(m['bilder'][a:i + 1], streng)
+    beginn, luecke = len(tafel), 0
+    for x in range(len(tafel) - 1, -1, -1):
+        luecke = 0 if tafel[x] else luecke + 1
+        if luecke > FPS:
+            break
+        if tafel[x]:
+            beginn = x
+    von = (a + beginn) / FPS
+    return von if beginn and t - von > 3 and schrift_laeuft(m, von, t, streng, gleich) else None
+
+
+def vor_tafeln(ms, funde):
+    """Beginnt der Abspann laut den gleichen Bildern der Staffel mitten in der Schrift, geht er bis zur ersten Tafel zurueck.
+    Bei verlaufendem Grund nur, wenn es in mindestens drei Folgen so ist: dort sieht eine dunkle Szene aehnlich aus"""
+    genau = [tafel_beginn(m, f[0]) if f else None for m, f in zip(ms, funde)]
+    grob = [tafel_beginn(m, f[0], False, .85) if f and g is None else None for m, f, g in zip(ms, funde, genau)]
+    viele = sum(x is not None for x in grob) >= 3
+    out = []
+    for f, g, h in zip(funde, genau, grob):
+        von = g if g is not None else h if viele else None
+        out.append((von, f[1], f[2], f[3] + ', davor läuft schon Schrift') if von is not None else f)
+    return out
 
 
 def ausschnitt(m, von, n):
@@ -1172,6 +1239,14 @@ def schiedsrichter(m, art, wir, jf, vorlagen):
         treffer, gut = m['gesehen']
         a, b = sorted((wir[1], jf[1]))
         teil = slice(int(a * FPS), int(b * FPS))
+        dunkel = m['bilder'][teil].reshape(-1, 336).max(1) < 12
+        if b - a <= 15 and len(dunkel) and dunkel[2:].mean() >= .8:
+            return ('wir' if wir[1] > jf[1] else 'jellyfin'), True  # nur Schwarz dazwischen: das gehoert noch dazu, danach beginnt die Folge
+        # Jellyfin hoert am Schwarz auf und bis zu unserem Ende kommt lange nichts Bekanntes mehr: dort laeuft schon die neue Folge,
+        # auch wenn sie so dunkel ist, dass ihre Bilder nicht zaehlen (Citadel S02E05)
+        um = m['bilder'][max(0, int((a - 1) * FPS)):int((a + 3) * FPS)].reshape(-1, 336).max(1) < 12
+        if jf[1] < wir[1] - 15 and um.sum() >= 3 and not treffer[int((a + 2) * FPS):int(b * FPS)].any():
+            return 'jellyfin', True
         if b * FPS > len(gut) + 2 or gut[teil].sum() < 2 * FPS:
             return None, False
         q = treffer[teil].sum() / gut[teil].sum()
@@ -1233,6 +1308,11 @@ def zweite_meinung(ms, funde, jf):
                     stufe = MITTEL if wir[3].startswith('nur in einer anderen Folge') else SICHER
                     neu[art] = (wir[0], wir[1], stufe, wir[3] + ', Jellyfin sagt dasselbe')
                 elif abs(wir[0] - von) > 3 or (art != 'Outro' and abs(wir[1] - bis) > 3):
+                    # Laeuft zwischen den beiden Zeiten schon Schrift, stimmt die fruehere, egal was in der Staffel ueblich ist
+                    if art == 'Outro' and m['dauer'] - min(von, wir[0]) <= 600 and schrift_laeuft(m, min(von, wir[0]), max(von, wir[0])):
+                        neu[art] = (wir[0], wir[1], SICHER, wir[3] + ', bei Jellyfin läuft schon Schrift') if wir[0] < von else (
+                            von, min(bis, m.get('angabe', m['dauer'])), SICHER, 'Zeit von Jellyfin, bei uns läuft schon Schrift', tuple(wir[:2]))
+                        continue
                     d = (von - wir[0], 0 if art == 'Outro' else bis - wir[1])
                     if wir[2] == SICHER and sum(abs(d[0] - a) <= 2 + .12 * abs(d[0]) and abs(d[1] - b) <= 2 for a, b in weg.get(art, [])) >= 5:
                         continue
