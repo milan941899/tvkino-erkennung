@@ -9,7 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 23                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 24                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -417,6 +417,66 @@ def karten_davor(m, t, hoechstens=45, luecke=15):
     return m['ab'] + i / FPS
 
 
+def kurze_tafeln(ms):
+    """Manche Serie (z. B. aeltere Staffeln von Mayday) zeigt nur gut 10 Sekunden Schrift auf Schwarz, danach helle Logos. Je Folge
+    der Beginn einer solchen Strecke ganz am Schluss, aber nur, wenn er in mindestens drei Folgen gleich weit vor dem Ende liegt"""
+    beginn = []
+    for m in ms:
+        fund = None
+        if len(m['werte']):
+            dunkel, hell, bunt = m['werte'].T
+            c = (dunkel > .80) & (bunt < 4) & (hell < .2)
+            for von, bis in laeufe(c, 2 * FPS):
+                t = m['ab'] + von / FPS
+                if bis - von >= 8 * FPS and m['dauer'] - t <= 45 and m['ab'] + bis / FPS >= m['dauer'] - 25 and (
+                        hell[von:bis] > .0008).mean() > .5:
+                    fund = t
+                    break
+        beginn.append(fund)
+    rest, n = haeufung([m['dauer'] - t for m, t in zip(ms, beginn) if t is not None], 4)
+    if n < 3 or n < .3 * len(ms):
+        return [None] * len(ms)
+    return [t if t is not None and abs(m['dauer'] - t - rest) <= 4 else None for m, t in zip(ms, beginn)]
+
+
+def schnitt_davor(ms, out, weit=60):
+    """Abspann, der mit einem schwarzen Schnitt und Namen ueber Bildern beginnt (z. B. Dexter: New Blood): die Schrift auf Schwarz
+    kommt erst spaeter. Liegt ein kurzes Schwarz vor dem Fund in der Staffel immer gleich weit vor dem Ende, beginnt dort der
+    Abspann. Je Folge der neue Beginn oder None"""
+    kandidaten = []
+    for m, a in zip(ms, out):
+        k = []
+        if a and len(m['werte']):
+            dunkel, hell, _ = m['werte'].T
+            schwarz = (dunkel > .97) & (hell < .0005)
+            for von, bis in laeufe(schwarz, 1):
+                t = m['ab'] + von / FPS
+                if bis - von >= FPS and a[0] - weit <= t <= a[0] - 5 and m['ab'] + bis / FPS < a[0] - 3:
+                    k.append((t, m['ab'] + bis / FPS))
+        kandidaten.append(k)
+    rest, n = haeufung([m['dauer'] - t for m, k in zip(ms, kandidaten) for t, _ in k], 4)
+    def passt(m, t, z):  # die Schwarzstrecke reicht bis an die uebliche Stelle heran
+        return m['dauer'] - z - 4 <= rest <= m['dauer'] - t + 4
+    folgen = sum(any(passt(m, t, z) for t, z in k) for m, k in zip(ms, kandidaten))
+    if folgen < 4 or folgen < .6 * len(ms):
+        return [None] * len(ms)
+    return [min((t for t, z in k if passt(m, t, z)), default=None) for m, k in zip(ms, kandidaten)]
+
+
+def ruhige_strecke(m):
+    """Abspann aus matter Schrift auf dunkelgrauem Grund (z. B. Into the Night): kaum Bewegung, keine Farbe, dunkel, bis zum
+    Schluss, hoechstens von ein paar Logos unterbrochen. [(Beginn, Ende)] solcher Strecken in den letzten Minuten"""
+    ab = int(round(m['ab'] * FPS))
+    n = min(len(m['werte']), len(m['bilder']) - ab)
+    if n < 60 * FPS:
+        return []
+    g = m['bilder'][ab:ab + n].reshape(n, -1).astype(np.int16)
+    _, hell, bunt = m['werte'][:n].T
+    ruhe = np.r_[0, np.abs(np.diff(g, axis=0)).mean(1)] < 5
+    c = ruhe & (bunt < 8) & (np.median(g, 1) <= 20) & (hell < .02)
+    return [(m['ab'] + von / FPS, m['ab'] + bis / FPS) for von, bis in laeufe(c, 6 * FPS) if bis - von >= 40 * FPS and c[von:bis].mean() > .8]
+
+
 def haeufung(werte, breite):
     """Mitte der groessten Gruppe aehnlicher Werte und ihre Groesse"""
     if not werte:
@@ -511,6 +571,27 @@ def abspann(ms):
                     out[i] = (schwarz_davor(m, karten_davor(m, k[0])), schluss, SICHER, 'Abspann neben verkleinertem Bild, wie in der Staffel')
                 elif a[1] < schluss and k[0] - a[1] <= 20 and a[0] < k[0]:
                     out[i] = (a[0], schluss) + tuple(a[2:])  # danach laeuft er neben dem verkleinerten Bild weiter
+    if any(a is None or a[2] == UNSICHER for a in out):
+        kurz = kurze_tafeln(ms)
+        # Ist der Abspann in der Staffel sonst laenger, waere die kurze Strecke nur sein letztes Stueck
+        lang = haeufung([m['dauer'] - a[0] for m, a in zip(ms, out) if a and a[2] == SICHER], 6)
+        if lang[1] >= 3 and any(t is not None and lang[0] - (m['dauer'] - t) > 6 for m, t in zip(ms, kurz)):
+            kurz = [None] * len(ms)
+        out = [(schwarz_davor(m, t), m['dauer'], SICHER, 'kurze Schrift auf Schwarz, in der Staffel gleich') if t is not None and (a is None or a[2] == UNSICHER) else a
+               for m, a, t in zip(ms, out, kurz)]
+    out = [(t, a[1], SICHER, a[3] + ', davor schwarzer Schnitt wie in der Staffel') if t is not None else a
+           for a, t in zip(out, schnitt_davor(ms, out))]
+    # Der Fund ist nur das letzte Stueck einer langen ruhigen, dunklen Strecke: der Abspann beginnt schon an deren Anfang
+    # (in der Staffel mehrfach gleich weit vor dem Ende, sonst ist es eher eine ruhige dunkle Schlussszene)
+    lang = []
+    for m, a in zip(ms, out):
+        r = [r for r in (ruhige_strecke(m) if a else []) if r[0] < a[0] - 15 and a[0] - 25 <= r[1] and r[0] - 5 <= a[0]
+             and r[1] >= m['dauer'] - 90]
+        lang.append(min(r) if r else None)
+    rest, n = haeufung([m['dauer'] - r[0] for m, r in zip(ms, lang) if r], 15)
+    if n >= 3 and n >= .5 * len(ms):
+        out = [(schwarz_davor(m, r[0]), a[1], a[2], a[3] + ', davor schon ruhige dunkle Schrifttafeln wie in der Staffel')
+               if r and abs(m['dauer'] - r[0] - rest) <= 15 else a for m, a, r in zip(ms, out, lang)]
     # Ohne Schrift auf Schwarz (z. B. Zeichentrick): liegt der Beginn in der Staffel immer gleich weit vor dem Ende, passt er
     halb = [m['dauer'] - a[0] for m, a in zip(ms, out) if a and a[2] == MITTEL]
     mitte, n = haeufung(halb, 5)
@@ -628,13 +709,15 @@ def intro_nachsuchen(ms, funde, davor=()):
 def intro_genau(ms, funde):
     """Die Musik findet das Intro, die Bilder seine genauen Grenzen: gleiche Bilder in anderen Folgen, sonst der Schnitt auf Schwarz"""
     werte = [merkmale(m['bilder']) if f else None for m, f in zip(ms, funde)]
+    laengen = [f[1] - f[0] for f in funde if f and f[2] == SICHER]
+    ueblich = float(np.median(laengen)) if len(laengen) >= 3 else 1e9
     out = []
     for i, f in enumerate(funde):
         if not f:
             out.append(None)
             continue
         von, bis = f[0], f[1]
-        ab, n = max(0, int(von * FPS) - 10 * FPS), int((bis - von + 35) * FPS)
+        ab, n = max(0, int(von * FPS) - 40 * FPS), int((bis - von + 65) * FPS)
         v, gut = (x[ab:ab + n] for x in werte[i])
         best, paare = np.zeros(len(v)), set()
         for j in sorted((j for j in range(len(ms)) if j != i and funde[j]), key=lambda j: abs(j - i))[:6]:
@@ -658,7 +741,10 @@ def intro_genau(ms, funde):
             while a > 0 and schwarz[a - 1] and lang[0] - a < 3 * FPS:
                 a -= 1
             neu = (ab + a) / FPS, (ab + b) / FPS
-            if abs(neu[0] - von) <= 10 and abs(neu[1] - bis) <= 20:
+            # weit davor nur, wenn das Intro dadurch nicht laenger wird als sonst (gleiche Rueckblick-Szenen vor dem Intro)
+            zu_lang = neu[0] < von - 10 and neu[1] - neu[0] > max(ueblich, bis - von) + 4
+            # die Musik setzt manchmal erst spaeter ein: gleiche Bilder davor gehoeren noch zum Intro
+            if -40 <= neu[0] - von <= 10 and abs(neu[1] - bis) <= 20 and not zu_lang:
                 out.append(neu + (SICHER if len(paare) >= 2 else f[2], f[3] + ', gleiche Bilder in %d' % len(paare)))
                 continue
         # Titel auf Schwarz: erst beim Schnitt beginnen, nicht schon in der Szene, in der die Musik einsetzt
@@ -678,6 +764,68 @@ def intro_genau(ms, funde):
                 z += 1
             bis, grund = z / FPS, grund + ', Titeltafel'
         out.append((von, bis, f[2], grund))
+    return out
+
+
+def intro_davor(ms, funde, weit=40, runden=3):
+    """Wie intro_davor_einmal, aber so oft, wie es weiter zurueck geht (das Fenster reicht nur 40 Sekunden)"""
+    jetzt = funde
+    for _ in range(runden):
+        neu = intro_davor_einmal(ms, jetzt, weit)
+        if all((a and a[0]) == (b and b[0]) for a, b in zip(neu, jetzt)):
+            break
+        jetzt = neu
+    # nicht laenger als die Intros sonst: davor koennen auch Rueckblick-Bilder liegen, die in anderen Folgen vorkommen
+    laengen = [g[1] - g[0] for g in jetzt if g and g[2] == SICHER]
+    ueblich = float(np.median(laengen)) if laengen else 0
+    out = []
+    for f, g in zip(funde, jetzt):
+        if f and g and g[0] < f[0] and g[1] - g[0] <= max(ueblich + 4, f[1] - f[0]):
+            f = (g[0], f[1], f[2], f[3] + ', davor schon gleiche Bilder')
+        out.append(f)
+    return out
+
+
+def intro_davor_einmal(ms, funde, weit):
+    """Beginnt das Intro mit Bildern, die in jeder Folge gleich sind, die Musik aber erst spaeter (z. B. Banshee): so weit
+    zurueckgehen, wie die Bilder auch rund um das Intro von mindestens zwei anderen Folgen vorkommen, egal an welcher Stelle"""
+    werte = [merkmale(m['bilder']) for m in ms]
+    vorlagen = []
+    for (v, gut), f in zip(werte, funde):
+        if f and f[2] == SICHER:
+            a, b = max(0, int((f[0] - weit) * FPS)), int(f[1] * FPS)
+            vorlagen.append(v[a:b][gut[a:b]])
+        else:
+            vorlagen.append(None)
+    if sum(x is not None and len(x) for x in vorlagen) < 3:
+        return funde
+    out = []
+    for i, f in enumerate(funde):
+        if not f or f[0] < 5:
+            out.append(f)
+            continue
+        v, gut = werte[i]
+        a = max(0, int((f[0] - weit) * FPS))
+        k = int(f[0] * FPS)
+        treffer = np.zeros(k - a, int)
+        for j, w in enumerate(vorlagen):
+            if j != i and w is not None and len(w):
+                treffer += (v[a:k] @ w.T).max(1) > .95
+        gleich = (treffer >= 2) & gut[a:k]
+        # vom Intro aus rueckwaerts, solange hoechstens 3 Sekunden ohne Treffer dazwischen liegen
+        beginn, luecke = k, 0
+        for x in range(k - a - 1, -1, -1):
+            luecke = 0 if gleich[x] else luecke + 1
+            if luecke > 3 * FPS:
+                break
+            if gleich[x]:
+                beginn = a + x
+        schwarz = ms[i]['bilder'][max(0, beginn - 2 * FPS):beginn].reshape(-1, 336).max(1) < 12
+        if len(schwarz) and schwarz.any():
+            beginn -= len(schwarz) - int(np.argmax(schwarz))
+        if k - beginn >= 3 * FPS and gleich[beginn - a:].sum() >= 3 * FPS:
+            f = (beginn / FPS, f[1], f[2], f[3])
+        out.append(f)
     return out
 
 
@@ -973,7 +1121,7 @@ def staffel(ms, davor=()):
     hilfe = [(m, z['Intro'] + (SICHER, '')) for m, z in davor if 'Intro' in z][-4:]
     genau = intro_genau(ms + [m for m, _ in hilfe], inn + [f for _, f in hilfe])[:len(ms)]
     inn = intro_pruefen(ms, [f if f is a else g for f, a, g in zip(inn, erst, genau)])
-    inn = benannt(ms, 'Intro', inn)
+    inn = benannt(ms, 'Intro', intro_davor(ms, inn))
     fest = fester_vorspann(ms, inn)
     rb, quoten = rueckblick(ms, fest, ab, davor)
     rb = benannt(ms, 'Recap', rb)
@@ -1070,6 +1218,10 @@ def zweite_meinung(ms, funde, jf):
     allein = [j['Intro'][1] - j['Intro'][0] for x, j in zip(funde, jf) if 'Intro' in j and 'Intro' not in x and not x.get('deckt')]
     ueblich, n = haeufung(allein, 3) if allein else (0, 0)
     karte = len(intros) <= .2 * len(ms) and n >= 4 and n >= .6 * len(ms)
+    # Abspann ueber Bildern (z. B. Miniatur Wunderland): nur Jellyfin findet ihn ueber die Musik. Liegt er in den meisten Folgen
+    # gleich weit vor dem Ende und widerspricht kein eigener sicherer Fund, stimmt er
+    schluss, n = haeufung([m['dauer'] - j['Outro'][0] for m, j in zip(ms, jf) if 'Outro' in j], 3)
+    musik = n >= 4 and n >= .6 * len(ms) and schluss <= 180 and all(abs(r - schluss) <= 6 for r in reste)
     out = []
     for m, x, j in zip(ms, funde, jf):
         neu = dict(x)
@@ -1095,7 +1247,8 @@ def zweite_meinung(ms, funde, jf):
                                     'Zeit von Jellyfin, ' + ('die Bilder passen besser' if klar else 'unsere Erkennung hat eine andere'), tuple(wir[:2]))
                 continue
             if art == 'Outro':
-                passt = von < m['dauer'] - 10 and sum(abs(m['dauer'] - von - r) <= 6 for r in reste) >= 3
+                passt = von < m['dauer'] - 10 and sum(abs(m['dauer'] - von - r) <= 6 for r in reste) >= 3 or (
+                    musik and abs(m['dauer'] - von - schluss) <= 3)
             elif art == 'Intro':
                 passt = sum(abs((bis - von) - (z[1] - z[0])) <= 3 and abs(von - z[0]) <= 120 for z in intros) >= 3 or (karte and abs(bis - von - ueblich) <= 4)
             else:

@@ -51,6 +51,13 @@ def gesucht():
     return out
 
 
+def dringend(grund):
+    """Reihenfolge fuer den begrenzten Platz: erst Staffeln ohne Abspann, dann mit fehlendem Abspann, dann der Rest"""
+    if 'Abspann nirgends' in grund:
+        return 0
+    return 1 if re.search(r'Abspann \d+/\d+[^|]*fehlt bei', grund) else 2
+
+
 def dateiname(name, staffel):
     return '%s-S%02d.zip' % (re.sub(r'[^A-Za-z0-9]+', '-', name).strip('-')[:40] or 'Serie', staffel)
 
@@ -103,7 +110,7 @@ def durchgang(version):
     except (OSError, ValueError):
         alt = {}
     neu, platz = {}, GRENZE
-    for (serie, staffel), (name, grund, stempel) in sorted(gesucht().items(), key=lambda x: (x[1][0].lower(), x[0][1])):
+    for (serie, staffel), (name, grund, stempel) in sorted(gesucht().items(), key=lambda x: (dringend(x[1][1]), x[1][0].lower(), x[0][1])):
         datei = dateiname(name, staffel)
         pfad = os.path.join(MESS, datei)
         if alt.get(datei, {}).get('stempel') != stempel or not os.path.exists(pfad):
