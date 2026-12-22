@@ -9,7 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 25                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 26                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -732,14 +732,26 @@ def intro_genau(ms, funde):
         schwarz = ms[i]['bilder'][ab:ab + n].reshape(-1, 336).max(1) < 12
         strecken = laeufe(best > .93, 6 * FPS)
         lang = max(strecken, key=lambda s: s[1] - s[0]) if strecken else (0, 0)
+        # Schnelle Schnitte (Zeitraffer in The Big Bang Theory) treffen nie genau dasselbe Bild. Laeuft die Musik durch, gehoeren
+        # die gleichen Stuecke davor und danach zusammen
+        t0, t1 = int(von * FPS) - ab, int(bis * FPS) - ab
+        for x, y in strecken:
+            if x >= t0 - 2 * FPS and y <= t1 + 2 * FPS and (best[x:y] > .93).sum() >= 1.5 * FPS and max(x - lang[1], lang[0] - y) <= 15 * FPS:
+                lang = min(lang[0], x), max(lang[1], y)
+        geflickt = lang not in strecken
         tafel = (ms[i]['bilder'][ab:ab + n].reshape(-1, 336) < 14).mean(1) > .9  # schwarz, hoechstens mit etwas Schrift
         a, b = lang
         if b - a >= 8 * FPS:
             weit = 8 if tafel[a:b].mean() > .7 else 3
+            # dunkler Titel am Schluss (Condor): solange die Musik laeuft, gehoert er noch dazu
+            if b < t1 - 3 * FPS and t1 - b <= 12 * FPS and tafel[b + FPS:t1].mean() >= .85:
+                b, weit = t1, (t1 - lang[1]) / FPS + 1
             while b < len(tafel) and tafel[b] and b - lang[1] < weit * FPS:
                 b += 1
             while a > 0 and schwarz[a - 1] and lang[0] - a < 3 * FPS:
                 a -= 1
+            if geflickt and t1 - b > 4 * FPS:
+                b = t1  # nur einzelne Stuecke gleich (Bloodline: Namen ueber dunklem Meer): das Ende sagt dann die Musik
             neu = (ab + a) / FPS, (ab + b) / FPS
             # weit davor nur, wenn das Intro dadurch nicht laenger wird als sonst (gleiche Rueckblick-Szenen vor dem Intro)
             zu_lang = neu[0] < von - 10 and neu[1] - neu[0] > max(ueblich, bis - von) + 4
@@ -1271,6 +1283,11 @@ def schiedsrichter(m, art, wir, jf, vorlagen):
     return ('wir' if a <= b else 'jellyfin'), min(a, b) < .6 * max(a, b) and abs(a - b) >= 1.5 and min(a, b) < 15
 
 
+def umschliesst(wir, jf):
+    """Jellyfins Intro ist deutlich laenger als unseres, enthaelt es und unseres ist nicht durch gleiche Bilder belegt"""
+    return not re.search('gleiche Bilder in (?!1\\b)', wir[3]) and jf[0] <= wir[0] + 2 and jf[1] >= wir[1] - 5 and jf[1] - jf[0] >= wir[1] - wir[0] + 5
+
+
 def zweite_meinung(ms, funde, jf):
     """Jellyfins eigene Funde als zweite Meinung. jf: je Folge {art: (von, bis)}
     Einig: dann ist die Zeit sicher. Nur Jellyfin: uebernehmen, wenn es zu den sicheren Funden der Staffel passt.
@@ -1297,11 +1314,22 @@ def zweite_meinung(ms, funde, jf):
     # gleich weit vor dem Ende und widerspricht kein eigener sicherer Fund, stimmt er
     schluss, n = haeufung([m['dauer'] - j['Outro'][0] for m, j in zip(ms, jf) if 'Outro' in j], 3)
     musik = n >= 4 and n >= .6 * len(ms) and schluss <= 180 and all(abs(r - schluss) <= 6 for r in reste)
+    # Wir haben nur ein Stueck der Musik und keine gleichen Bilder (Banshee: jedes Mal andere Fotos), Jellyfin in der ganzen Staffel
+    # ein gleich langes Intro, das unseres umschliesst: dann stimmt seines
+    ganz = [j['Intro'][1] - j['Intro'][0] for j in jf if 'Intro' in j]
+    belegt = [z[1] - z[0] for z in intros if 'gleiche Bilder in' in z[3]]
+    laenge, n = haeufung(ganz, 4) if ganz else (0, 0)
+    laenger = laenge if n >= 4 and n >= .6 * len(ganz) and laenge <= 150 else 0
     out = []
     for m, x, j in zip(ms, funde, jf):
         neu = dict(x)
         for art, (von, bis) in j.items():
             wir = x.get(art)
+            # Sind unsere Laengen durch gleiche Bilder belegt und untereinander gleich, bleiben sie (Young Sheldon)
+            eigen = wir and 'gleiche Bilder in' in wir[3] and len(belegt) >= 4 and abs(wir[1] - wir[0] - float(np.median(belegt))) <= 4
+            if art == 'Intro' and wir and laenger and not eigen and umschliesst(wir, (von, bis)) and abs(bis - von - laenger) <= 6:
+                neu[art] = (von, max(bis, wir[1]) if wir[1] - bis <= 5 else bis, SICHER, 'Zeit von Jellyfin, in der Staffel gleich lang, bei uns nur ein Teil', tuple(wir[:2]))
+                continue
             if wir:
                 if wir[2] != SICHER and abs(wir[0] - von) <= 3 and (art == 'Outro' or abs(wir[1] - bis) <= 3):
                     # Musik aus nur einer anderen Folge: Jellyfin vergleicht genauso und irrt sich dann genauso
