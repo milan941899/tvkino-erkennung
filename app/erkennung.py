@@ -9,7 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 27                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 28                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -1047,9 +1047,35 @@ def tafeln_werten(out, tafeln):
     return neu
 
 
+def fundstellen(v, gut, kartei, von, bis, gleich=.955):
+    """Aus wie vielen verschiedenen Stellen frueherer Folgen stammen die Bilder zwischen von und bis (Bildnummern)? Ein Rueckblick
+    springt alle paar Sekunden woanders hin. Eine wiederholte Szene, ein Logo oder ein Vorspann kommt aus einer einzigen"""
+    n = bis - von
+    best, wo = np.full(n, gleich), np.full((n, 2), -1)
+    for j, w in enumerate(kartei):
+        if len(w):
+            t = v[von:bis] @ w.T
+            k = t.argmax(1)
+            x = t[np.arange(n), k]
+            besser = x > best
+            best[besser] = x[besser]
+            wo[besser, 0], wo[besser, 1] = j, k[besser]
+    stellen, lauf = [], []
+    for x in range(n + 1):
+        ok = x < n and gut[von + x] and wo[x, 0] >= 0
+        if ok and lauf and wo[x, 0] == lauf[-1][0] and abs(wo[x, 1] - lauf[-1][1]) <= 6:
+            lauf.append(tuple(wo[x]))
+            continue
+        if len(lauf) >= 2 and not any(j == lauf[0][0] and abs(k - lauf[0][1]) < 20 * FPS for j, k in stellen):
+            stellen.append(lauf[0])
+        lauf = [tuple(wo[x])] if ok else lauf if x < n and not gut[von + x] else []
+    return len(stellen)
+
+
 def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=99):
     """Bilder vom Anfang, die schon in frueheren Folgen der Staffel zu sehen waren"""
     out, kartei, anteile, quoten, tafeln, bekannte, stellen = [], [], [], [], [], [], []
+    zahl = []
     for m, z in davor:
         v, gut = merkmale(m['bilder'])
         kartei.append(v[fuer_kartei(gut, (z.get('Intro'), z.get('Outro')))])
@@ -1075,6 +1101,7 @@ def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=99):
             if bis - von >= 10 * FPS and treffer[von:bis].sum() >= 6 * FPS and anteil >= .3:
                 fund = (0.0, bis / FPS, SICHER if anteil >= .75 and bis - von >= 15 * FPS else MITTEL,
                         '%d %% der Bilder aus früheren Folgen' % round(100 * anteil))
+        zahl.append(fundstellen(v, gut, fremde, von, bis) if fund and fund[2] == MITTEL and fund[1] <= 150 else 0)
         out.append(fund)
         anteile.append(anteil if fund else 0)
         tafel, b = rueckblick_tafel(m, v, gut, fremde, [s for s in (intros[i],) if s])
@@ -1087,6 +1114,8 @@ def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=99):
         kartei.append(v[fuer_kartei(gut, (intros[i], abspaenne[i]))])
     out = texttafel(ms, tafeln_werten(out, tafeln), tafeln, bekannte)
     out = aufwerten(out, intros, [bool(f) and deutliches_ende(f, *s, t) for f, s, t in zip(out, stellen, intros)])
+    # Aus mehreren Stellen zusammengeschnitten: das ist einer, auch wenn die Serie sonst keine hat
+    out = [f[:2] + (SICHER, f[3] + ' aus %d Stellen' % n) if f and f[2] == MITTEL and n >= (3 if f[1] <= 80 else f[1] / 12) else f for f, n in zip(out, zahl)]
     # Serien schneiden ihre Rueckblicke meist gleich lang: passt die Laenge zu mehreren sicheren, ist es einer
     sicher = [f[1] for f in out if f and f[2] == SICHER]
     return [(f[0], f[1], SICHER, f[3] + ', passt zur Staffel') if f and f[2] == MITTEL and (
@@ -1254,6 +1283,12 @@ def schiedsrichter(m, art, wir, jf, vorlagen):
         dunkel = m['bilder'][teil].reshape(-1, 336).max(1) < 12
         if b - a <= 15 and len(dunkel) and dunkel[2:].mean() >= .8:
             return ('wir' if wir[1] > jf[1] else 'jellyfin'), True  # nur Schwarz dazwischen: das gehoert noch dazu, danach beginnt die Folge
+        # Hoechstens noch ein Rest der letzten Szene, dann bis zu unserem Ende nur Schwarz oder eine Titelkarte: danach beginnt die Folge
+        karte = tafeln(m['bilder'][teil], False)[0]
+        if wir[1] > jf[1] and b - a <= 20 and len(karte) > FPS and karte[-FPS:].all():
+            rest = len(karte) - next((x for x, k in enumerate(karte[::-1]) if not k), len(karte))
+            if rest <= 8 * FPS:
+                return 'wir', True
         # Jellyfin hoert am Schwarz auf und bis zu unserem Ende kommt lange nichts Bekanntes mehr: dort laeuft schon die neue Folge,
         # auch wenn sie so dunkel ist, dass ihre Bilder nicht zaehlen (Citadel S02E05)
         um = m['bilder'][max(0, int((a - 1) * FPS)):int((a + 3) * FPS)].reshape(-1, 336).max(1) < 12
@@ -1266,6 +1301,10 @@ def schiedsrichter(m, art, wir, jf, vorlagen):
         # Auch im Rueckblick sind manche Bilder neu. Gegen das laengere Stueck spricht nur, wenn kurz vorher noch fast alles bekannt war
         vor = slice(max(0, int((a - 15) * FPS)), int(a * FPS))
         davor = treffer[vor].sum() / max(1, gut[vor].sum())
+        # Das laengere Stueck hoert am Schwarz auf und besteht zu einem guten Teil aus bekannten Bildern
+        schluss = m['bilder'][max(0, int((b - 2) * FPS)):int((b + 2) * FPS)].reshape(-1, 336).max(1) < 14
+        if q >= .3 and schluss.sum() >= 2 and b - a >= 4:
+            return laenger, True
         return (laenger if q >= .3 else kuerzer), bool(q >= .6 or (q <= .1 and davor >= .6 and gut[teil].sum() >= 6 * FPS))
     werte = []
     for z in (wir, jf):
@@ -1315,9 +1354,177 @@ def gleicher_schluss(ms, i, a, b):
     return folgen >= 2
 
 
+def schwarz_bei(m, t):
+    """Beginnt bei t eine Schwarzblende von mindestens anderthalb Sekunden, und davor war noch ein Bild?"""
+    hell = m['bilder'][max(0, int((t - 4) * FPS)):int((t + 3) * FPS)].reshape(-1, 336).max(1)
+    vorn = min(len(hell), 3 * FPS)
+    return bool(len(hell) > 3 * FPS and (hell[vorn:] < 14).sum() >= 1.5 * FPS and (hell[:vorn] > 30).any())
+
+
+def beginnt_schwarz(m, a, b):
+    """Bei a wird es ganz schwarz, danach kommen bis b nur noch Tafeln: dort ist die Folge zu Ende"""
+    tafel, schrift = tafeln(m['bilder'][int((a + .5) * FPS):int((a + 2.5) * FPS)])
+    return bool(len(tafel) and tafel.all() and not schrift.any() and nur_tafeln(m, a, b))
+
+
+def tafeln_wie_andere(ms, jf, funde, i, a, b):
+    """Zwischen a und b liegen nur Tafeln (Riverdale: der Titel), und in mindestens zwei anderen Folgen ist es genauso"""
+    def fall(k, x, y):
+        m = ms[k]
+        teil = m['bilder'][int((x + 1) * FPS):int(y * FPS)]
+        zwischen, _ = tafeln(teil, False)
+        if len(teil) and np.median(teil.reshape(len(teil), -1).max(1)) > 130:
+            return False  # helles Schlussbild vor Schwarz, keine Schrift
+        return bool(len(zwischen) and zwischen.mean() >= .9 and bildwechsel(m['bilder'], int(x * FPS)))
+    if not fall(i, a, b):
+        return False
+    n = 0
+    for k, (x, j) in enumerate(zip(funde, jf)):
+        if k != i and 'Outro' in x and 'Outro' in j and abs(x['Outro'][0] - j['Outro'][0] - (b - a)) <= 2.5:
+            n += fall(k, j['Outro'][0], x['Outro'][0])
+    return n >= 2
+
+
+def titel_vor_abspann(ms, i, a, b):
+    """Kurz vor unserem Beginn nur Schwarz und dieselbe Titelkarte wie in anderen Folgen (SEAL Team, Under the Dome)"""
+    if b - a > 15:
+        return False
+    m, n = ms[i], int((b - a) * FPS)
+    k = int(a * FPS)
+    v, gut = merkmale(m['bilder'][k:k + n])
+    dunkel = tafeln(m['bilder'][k:k + n], False)[0]
+    folgen = 0
+    for j, x in enumerate(ms):
+        if j == i or folgen >= 2:
+            continue
+        best = np.zeros(len(v), bool)
+        for d in range(-4 * FPS, 4 * FPS + 1):
+            q = int((x['dauer'] - (m['dauer'] - a)) * FPS) + d
+            if q < 0 or q + n > len(x['bilder']):
+                continue
+            w, g = merkmale(x['bilder'][q:q + n])
+            t = ((v * w).sum(1) > .93) & gut & g if len(w) == len(v) else best
+            best = t if t.sum() > best.sum() else best
+        folgen += bool(best.sum() >= 1.5 * FPS and (best | dunkel)[FPS:].mean() >= .8)
+    return folgen >= 2
+
+
+def gleiche_schlussmusik(ms, i, a, b):
+    """Laeuft von a bis b dieselbe Musik wie in mindestens zwei anderen Folgen gleich weit vor dem Ende? Erst ab 25 Sekunden:
+    kurz vor dem Abspann beginnt die Musik oft schon in der letzten Szene (Profiling Paris)"""
+    if b - a < 25:
+        return False
+    def ton(m, von, bis):
+        return m['ton'][max(0, int(von / ITEM)):int(bis / ITEM)].astype(np.uint32)
+    m, folgen = ms[i], 0
+    x = ton(m, a + 2, b)
+    if len(x) < 50:
+        return False
+    for j, y in enumerate(ms):
+        if j == i or folgen >= 2:
+            continue
+        t = y['dauer'] - (m['dauer'] - a)
+        w = ton(y, t + 2 - 6, t + (b - a) + 6)
+        for d in range(0, len(w) - len(x) + 1):
+            fehler = np.unpackbits((x ^ w[d:d + len(x)]).view(np.uint8)).reshape(len(x), 32).sum(1)
+            if (fehler <= 9).mean() >= .55:
+                folgen += 1
+                break
+    return folgen >= 2
+
+
+def wie_andere(ms, i, a, b, fenster):
+    """Je Bild von Folge i zwischen a und b: (gleich wie in anderen Folgen, nur Schwarz oder Tafel, ganz schwarz)"""
+    m = ms[i]['bilder'][int(a * FPS):int(b * FPS)]
+    v, gut = merkmale(m)
+    stimmen, n = np.zeros(len(v), int), 0
+    for j in sorted((j for j in fenster if j != i), key=lambda j: abs(j - i))[:7]:
+        c, d = fenster[j]
+        w, g = merkmale(ms[j]['bilder'][int(c * FPS):int(d * FPS)])
+        if not len(w):
+            continue
+        gleich = ((v @ w.T) > .93) & gut[:, None] & g[None]
+        x, y = np.where(gleich)
+        if len(x) < 12:
+            continue
+        zahl = np.convolve(np.bincount(y - x + len(v)), [1, 1, 1], 'same')
+        k, t = int(zahl.argmax()) - len(v), np.zeros(len(v), bool)
+        for q in (-1, 0, 1):
+            u = np.arange(len(v)) + k + q
+            ok = (u >= 0) & (u < len(w))
+            t[ok] |= gleich[np.arange(len(v))[ok], u[ok]]
+        if t.sum() >= 5 * FPS:
+            stimmen, n = stimmen + t, n + 1
+    tafel, schrift = tafeln(m, False)
+    return stimmen >= max(2, .4 * n) if n >= 2 else np.zeros(len(v), bool), tafel, m.reshape(len(m), -1).max(1) < 14, n
+
+
+def intro_kanten(ms, i, wir, jf, fenster):
+    """Anfang und Ende des Intros einzeln: Was zwischen den beiden Zeiten liegt, gehoert dazu, wenn es in anderen Folgen gleich ist
+    oder nur Schwarz oder Tafel. Rueckgabe: (von, bis, klar)"""
+    a, b = max(0, min(wir[0], jf[0]) - 2), max(wir[1], jf[1]) + 2
+    gleich, tafel, schwarz, n = wie_andere(ms, i, a, b, fenster)
+    if n < 2:
+        return wir[0], wir[1], False
+    dazu, klar = gleich | tafel, True
+    def platz(t):
+        return min(len(dazu), max(0, int((t - a) * FPS)))
+    von, bis = wir[0], wir[1]
+    if abs(wir[0] - jf[0]) > 3:
+        lo, hi = platz(min(wir[0], jf[0])), platz(max(wir[0], jf[0]))
+        beginn, luecke = hi, 0
+        for x in range(hi - 1, lo - 1, -1):
+            luecke = 0 if dazu[x] else luecke + 1
+            if luecke > FPS:
+                break
+            if dazu[x]:
+                beginn = x
+        von = a + beginn / FPS
+        if beginn <= lo + FPS:
+            von = min(wir[0], jf[0])
+        elif beginn >= hi:
+            von = max(wir[0], jf[0])
+        if wir[0] < jf[0] and 'davor schon gleiche Bilder' in wir[3]:
+            von = wir[0]
+        elif jf[0] < wir[0] and von > jf[0] + 1 and hi - lo <= 35 * FPS:
+            # Vorspann mit jedes Mal anderen Fotos (Banshee) oder schnellen Schnitten (Cold Case): er beginnt mit dem ersten Stueck,
+            # das in anderen Folgen gleich ist
+            erstes = next((x for x in range(lo, min(beginn, hi - 1)) if gleich[x:x + 2].all()), None)
+            if erstes is not None and dazu[erstes:hi].mean() >= .3:
+                von = a + erstes / FPS
+            elif gleich[lo:hi].mean() > .1:
+                klar = False
+    if abs(wir[1] - jf[1]) > 3:
+        lo, hi = platz(min(wir[1], jf[1])), platz(max(wir[1], jf[1]))
+        ende, luecke, dunkel = lo, 0, 0
+        for x in range(lo, hi):
+            if dunkel >= FPS and not tafel[x]:
+                break  # nach dem Schwarz beginnt die Folge, auch wenn dort Bilder aus dem Rueckblick kommen (Homeland)
+            dunkel = dunkel + 1 if schwarz[x] else 0
+            luecke = 0 if dazu[x] else luecke + 1
+            if luecke > FPS:
+                break
+            if dazu[x]:
+                ende = x + 1
+        bis = a + ende / FPS
+        if ende >= hi - FPS:
+            bis = max(wir[1], jf[1])
+        elif ende <= lo:
+            bis = min(wir[1], jf[1])
+            klar = jf[1] < wir[1] or jf[1] - wir[1] <= 6
+        if bis < wir[1] - 1:
+            # Kuerzen nur, wenn wir nach dem Schwarz noch in die Folge hineinlaufen. Endet unseres selbst am Schwarz, war der Titel dazwischen
+            am_schwarz = schwarz[max(0, hi - 3):hi + 3].any()
+            nach_schwarz = dunkel >= FPS and hi - ende >= 3 * FPS
+            if am_schwarz or not nach_schwarz:
+                klar, bis = klar and bool(am_schwarz), wir[1]
+    return von, bis, klar and bis - von >= 5
+
+
 def umschliesst(wir, jf):
     """Jellyfins Intro ist deutlich laenger als unseres, enthaelt es und unseres ist nicht durch gleiche Bilder belegt"""
-    return not re.search('gleiche Bilder in (?!1\\b)', wir[3]) and jf[0] <= wir[0] + 2 and jf[1] >= wir[1] - 5 and jf[1] - jf[0] >= wir[1] - wir[0] + 5
+    belegt = re.search('gleiche Bilder in (?!1\\b)', wir[3]) and jf[1] - jf[0] < wir[1] - wir[0] + 15
+    return not belegt and jf[0] <= wir[0] + 2 and jf[1] >= wir[1] - 7 and jf[1] - jf[0] >= wir[1] - wir[0] + 5
 
 
 def zweite_meinung(ms, funde, jf):
@@ -1345,6 +1552,7 @@ def zweite_meinung(ms, funde, jf):
     # Abspann ueber Bildern (z. B. Miniatur Wunderland): nur Jellyfin findet ihn ueber die Musik. Liegt er in den meisten Folgen
     # gleich weit vor dem Ende und widerspricht kein eigener sicherer Fund, stimmt er
     schluss, n = haeufung([m['dauer'] - j['Outro'][0] for m, j in zip(ms, jf) if 'Outro' in j], 3)
+    immer = n >= 5 and n >= .8 * sum('Outro' in j for j in jf)
     musik = n >= 4 and n >= .6 * len(ms) and schluss <= 180 and all(abs(r - schluss) <= 6 for r in reste)
     # Wir haben nur ein Stueck der Musik und keine gleichen Bilder (Banshee: jedes Mal andere Fotos), Jellyfin in der ganzen Staffel
     # ein gleich langes Intro, das unseres umschliesst: dann stimmt seines
@@ -1352,15 +1560,22 @@ def zweite_meinung(ms, funde, jf):
     belegt = [z[1] - z[0] for z in intros if 'gleiche Bilder in' in z[3]]
     laenge, n = haeufung(ganz, 4) if ganz else (0, 0)
     laenger = laenge if n >= 4 and n >= .6 * len(ganz) and laenge <= 150 else 0
+    fenster = {}
+    for i, (x, j) in enumerate(zip(funde, jf)):
+        z = [y[:2] for y in (x.get('Intro'), j.get('Intro')) if y and y[1] - y[0] <= 170]
+        if z and max(y[1] for y in z) - min(y[0] for y in z) <= 300:
+            fenster[i] = max(0, min(y[0] for y in z) - 30), max(y[1] for y in z) + 15
     out = []
     for i, (m, x, j) in enumerate(zip(ms, funde, jf)):
         neu = dict(x)
         for art, (von, bis) in j.items():
             wir = x.get(art)
             # Sind unsere Laengen durch gleiche Bilder belegt und untereinander gleich, bleiben sie (Young Sheldon)
-            eigen = wir and 'gleiche Bilder in' in wir[3] and len(belegt) >= 4 and abs(wir[1] - wir[0] - float(np.median(belegt))) <= 4
-            if art == 'Intro' and wir and laenger and not eigen and umschliesst(wir, (von, bis)) and abs(bis - von - laenger) <= 6:
+            eigen = wir and 'gleiche Bilder in' in wir[3] and len(belegt) >= 4 and abs(wir[1] - wir[0] - float(np.median(belegt))) <= 4 and laenger - (wir[1] - wir[0]) < 12
+            if art == 'Intro' and wir and laenger and not eigen and umschliesst(wir, (von, bis)) and abs(bis - von - laenger) <= 10:
                 neu[art] = (von, max(bis, wir[1]) if wir[1] - bis <= 5 else bis, SICHER, 'Zeit von Jellyfin, in der Staffel gleich lang, bei uns nur ein Teil', tuple(wir[:2]))
+                if 'Recap' in neu and neu['Recap'][1] > von + 5:
+                    del neu['Recap']  # die Bilder des Vorspanns sahen wie ein Rueckblick aus
                 continue
             if wir:
                 if wir[2] != SICHER and abs(wir[0] - von) <= 3 and (art == 'Outro' or abs(wir[1] - bis) <= 3):
@@ -1379,6 +1594,22 @@ def zweite_meinung(ms, funde, jf):
                     if art == 'Outro' and von < wir[0] and wir[0] - von <= 240 and gleicher_schluss(ms, i, von, wir[0]):
                         neu[art] = (von, min(bis, m.get('angabe', m['dauer'])), SICHER, 'Zeit von Jellyfin, die Bilder ab dort sind in der Staffel gleich', tuple(wir[:2]))
                         continue
+                    if art == 'Outro' and von < wir[0] and m['dauer'] - von <= 600:
+                        warum = ('dort wird es schwarz, danach nur noch Tafeln' if beginnt_schwarz(m, von, wir[0]) else
+                                 'nur Tafeln wie in der Staffel' if tafeln_wie_andere(ms, jf, funde, i, von, wir[0]) else
+                                 'davor schon der Titel wie in der Staffel' if titel_vor_abspann(ms, i, von, wir[0]) else
+                                 'die Musik ab dort ist in der Staffel gleich' if gleiche_schlussmusik(ms, i, von, wir[0]) else
+                                 'dort wird es schwarz, in der Staffel immer gleich weit vor dem Ende' if immer and abs(m['dauer'] - von - schluss) <= 4 and
+                                 schwarz_bei(m, von) else '')
+                        if warum:
+                            neu[art] = (von, min(bis, m.get('angabe', m['dauer'])), SICHER, 'Zeit von Jellyfin, ' + warum, tuple(wir[:2]))
+                            continue
+                    if art == 'Intro' and wir[2] == SICHER:
+                        a, b, klar = intro_kanten(ms, i, wir, (von, bis), fenster)
+                        if klar:
+                            anders = max(abs(a - wir[0]), abs(b - wir[1])) > 1
+                            neu[art] = (a, b, SICHER, wir[3] + (', Grenzen mit Jellyfin abgeglichen' if anders else ', Jellyfins Grenzen passen nicht zu den Bildern')) + ((tuple(wir[:2]),) if anders else ())
+                            continue
                     d = (von - wir[0], 0 if art == 'Outro' else bis - wir[1])
                     if wir[2] == SICHER and sum(abs(d[0] - a) <= 2 + .12 * abs(d[0]) and abs(d[1] - b) <= 2 for a, b in weg.get(art, [])) >= 5:
                         continue
