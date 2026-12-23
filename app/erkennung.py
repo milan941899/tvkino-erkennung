@@ -9,7 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 28                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 29                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -487,8 +487,15 @@ def haeufung(werte, breite):
     return float(np.median(w[np.abs(w - w[best]) <= breite])), int(n[best])
 
 
+def kapitel_automatisch(kapitel):
+    """Alle fuenf oder zehn Minuten eine Marke: die hat ein Programm gesetzt, sie sagt nichts ueber den Abspann (Mayday Staffel 1)"""
+    d = np.diff(np.asarray(kapitel, float))
+    return bool(len(d) >= 4 and np.median(d) >= 60 and np.median(np.abs(d - np.median(d))) < 1.5)
+
+
 def abspann(ms):
     """Je Folge (Beginn, Ende, Sicherheit, Begruendung) oder None"""
+    ms = [dict(m, kapitel=m['kapitel'][:0]) if kapitel_automatisch(m['kapitel']) else m for m in ms]
     bild = [abspann_bild(m) for m in ms]
     rest, n = haeufung([m['dauer'] - b[0] for m, b in zip(ms, bild) if b], 6)
     stark = n >= 3 and n >= .5 * sum(1 for b in bild if b)
@@ -1244,9 +1251,13 @@ def vor_tafeln(ms, funde):
     genau = [tafel_beginn(m, f[0]) if f else None for m, f in zip(ms, funde)]
     grob = [tafel_beginn(m, f[0], False, .85) if f and g is None else None for m, f, g in zip(ms, funde, genau)]
     viele = sum(x is not None for x in grob) >= 3
+    rest, n = haeufung([m['dauer'] - f[0] for m, f in zip(ms, funde) if f], 5)
+    fest = n >= 5 and n >= .6 * len(ms) and sum(x is not None for x in genau) + (sum(x is not None for x in grob) if viele else 0) < 3
     out = []
-    for f, g, h in zip(funde, genau, grob):
+    for m, f, g, h in zip(ms, funde, genau, grob):
         von = g if g is not None else h if viele else None
+        if von is not None and fest and f[0] - von > 20 and abs(m['dauer'] - f[0] - rest) <= 6:
+            von = None  # passt schon genau zur Staffel, davor war es nur eine dunkle Szene (Lost)
         out.append((von, f[1], f[2], f[3] + ', davor läuft schon Schrift') if von is not None else f)
     return out
 
@@ -1521,6 +1532,247 @@ def intro_kanten(ms, i, wir, jf, fenster):
     return von, bis, klar and bis - von >= 5
 
 
+# ---------------------------------------------------------------- letzte Pruefung des Abspanns an den Bildern der Staffel
+def schlussmerkmale(m, von, bis):
+    """Wie merkmale, aber auch fuer kleine Schrift auf Schwarz, deren Bilder fast nur dunkel sind"""
+    v = m['bilder'][max(0, int(von * FPS)):max(0, int(bis * FPS))].reshape(-1, 336).astype(np.float32)
+    if not len(v):
+        return np.zeros((0, 336), np.float32), np.zeros(0, bool)
+    v = v - v.mean(1, keepdims=True)
+    gut = v.std(1) > 2.5
+    return v / (np.linalg.norm(v, axis=1, keepdims=True) + 1e-6), gut
+
+
+def auch_bei_anderen(ms, i, von, bis, weit=60):
+    """Je Bild von Folge i zwischen von und bis: in wie vielen anderen Folgen kommt es am Schluss auch vor?"""
+    m = ms[i]
+    v, gut = schlussmerkmale(m, von, bis)
+    zahl = np.zeros(len(v), int)
+    for j in sorted((j for j in range(len(ms)) if j != i), key=lambda j: abs(j - i))[:8]:
+        x = ms[j]
+        w, g = schlussmerkmale(x, x['dauer'] - (m['dauer'] - von) - weit, x['dauer'])
+        if g.any():
+            zahl += ((v @ w[g].T).max(1) > .95) & gut
+    return zahl
+
+
+def karten_vor_abspann(ms, i, t, jf=None, weit=25):
+    """Direkt vor unserem Beginn schon Titelkarte oder Namen, die in anderen Folgen auch am Schluss kommen, dazwischen hoechstens
+    Schwarz (SEAL Team, Riverdale, Hawaii Five-0). Rueckgabe: deren Beginn oder None"""
+    a = max(0, t - weit)
+    zahl = auch_bei_anderen(ms, i, a, t)
+    if jf is not None and 3 <= t - jf <= 15:
+        zahl[max(0, int((jf - a) * FPS)):] *= 2  # Jellyfin beginnt auch dort: dann genuegt eine andere Folge
+    if not len(zahl) or (zahl >= 2).sum() < 3:
+        return None
+    bild = ms[i]['bilder']
+    tafel = tafeln(bild[int(a * FPS):int(a * FPS) + len(zahl)], False)[0]
+    dazu, beginn, luecke = tafel | (zahl >= 2), len(zahl), 0
+    for x in range(len(zahl) - 1, -1, -1):
+        luecke = 0 if dazu[x] else luecke + 1
+        if luecke > FPS:
+            break
+        if dazu[x]:
+            beginn = x
+    if beginn == 0 and weit < 160:
+        return karten_vor_abspann(ms, i, t, jf, weit * 2.5)  # laeuft noch weiter zurueck (Into the Night)
+    if (zahl[beginn:] >= 2).sum() < 3 or beginn == 0:
+        return None
+    # Eine dunkle Schlussszene kann wie eine Tafel aussehen: erst ab dem Schwarz vor dem ersten gleichen Bild zaehlen
+    erstes = beginn + int(np.argmax(zahl[beginn:] >= 2))
+    schwarz = bild[int(a * FPS):int(a * FPS) + len(zahl)].reshape(-1, 336).max(1) < 20
+    while erstes > beginn and schwarz[erstes - 1]:
+        erstes -= 1
+    von = (int(a * FPS) + erstes) / FPS
+    return von if t - von >= 3 and bildwechsel(bild, int(von * FPS)) else None
+
+
+def szene_am_beginn(ms, i, a, rest):
+    """Unser Beginn liegt noch in einer dunklen Szene (Lost, The Blacklist): erst Sekunden spaeter kommen Tafeln, die dann
+    durchlaufen. Rueckgabe: der richtige Beginn oder None. rest: ueblicher Abstand zum Ende in der Staffel oder None"""
+    m, k = ms[i], int(a[0] * FPS)
+    ende = min(len(m['bilder']), k + 90 * FPS)
+    tafel = tafeln(m['bilder'][k:ende], False)[0]
+    if len(tafel) < 30 * FPS:
+        return None
+    erste = next((x for x in range(len(tafel) - 12 * FPS) if tafel[x:x + 12 * FPS].mean() >= .85 and tafel[x]), None)
+    if erste is None or erste < 4 * FPS or tafel[:erste].mean() > .35:
+        return None
+    if (auch_bei_anderen(ms, i, k / FPS, (k + erste) / FPS) >= 2).mean() > .1:
+        return None  # Titelkarte oder fester Hintergrund, das gehoert dazu
+    teil = m['bilder'][k:k + erste].astype(int)
+    if max((np.median(teil[:, h].reshape(erste, -1), 1) < 14).mean() for h in (slice(0, 7), slice(7, 12))) > .5 and (
+            np.ptp(teil[:, :7, [0, 1, 22, 23]].reshape(erste, -1), axis=1) <= 6).mean() > .5:
+        return None  # oben schon Schrift auf Schwarz, unten nur eine Senderleiste (Billions)
+    neu = (k + erste) / FPS
+    if erste > 15 * FPS and (rest is None or abs(m['dauer'] - neu - rest) > 12):
+        return None
+    return neu if bildwechsel(m['bilder'], k + erste) else None
+
+
+def beginn_nach_musik(ms, i, a, funde):
+    """Anderen Folgen beginnt der Abspann laengst vorher, mit derselben Musik ueber Bildern (Dexter: Wiedererwachen). Laeuft sie
+    hier genauso, beginnt er auch hier dort. Rueckgabe: Beginn oder None"""
+    m, rest = ms[i], ms[i]['dauer'] - a[0]
+    lang = [j for j, f in enumerate(funde) if j != i and f and f[2] == SICHER and rest + 25 <= ms[j]['dauer'] - f[0] <= rest + 150]
+    if not lang or 'ton' not in m:
+        return None
+    def ton(x, r0, r1):
+        return x['ton'][max(0, int((x['dauer'] - r0) / ITEM)):max(0, int((x['dauer'] - r1) / ITEM))].astype(np.uint32)
+    stellen, gleich = [], 0
+    for j, x in enumerate(ms):
+        if j == i or 'ton' not in x:
+            continue
+        ziel = max(ms[q]['dauer'] - funde[q][0] for q in lang)
+        eigen, fremd = ton(m, ziel - 8, rest), ton(x, ziel - 8 + 15, rest - 15)
+        if len(eigen) < 80 or len(fremd) < len(eigen):
+            continue
+        best = (0, 0)
+        for d in range(len(fremd) - len(eigen) + 1):
+            f = fremd[d:d + len(eigen)] ^ eigen
+            g = float((POP[f & 65535] + POP[f >> 16] <= 9).mean())
+            best = max(best, (g, d))
+        if best[0] >= .65:
+            gleich += 1
+            if j in lang:
+                stellen.append(ms[j]['dauer'] - funde[j][0] + best[1] * ITEM - 15)
+    if not stellen or gleich < 2:
+        return None
+    t = m['dauer'] - min(stellen)
+    # auf den naechsten Schnitt legen
+    b = m['bilder'][max(0, int((t - 4) * FPS)):int((t + 4) * FPS)].astype(np.int16)
+    if len(b) < 2:
+        return None
+    return max(0, int((t - 4) * FPS)) / FPS + (int(np.abs(np.diff(b, axis=0)).mean((1, 2)).argmax()) + 1) / FPS
+
+
+def bis_zum_schluss(m, bis):
+    """Nach unserem Ende kommen nur noch Tafeln, Schwarz und kurze Logos (THEM, Tote Maedchen luegen nicht): der Abspann geht bis zum
+    Ende der Datei. Eine Szene oder Vorschau danach soll dagegen niemand verpassen"""
+    if m['dauer'] - bis < 3:
+        return False
+    tafel = tafeln(m['bilder'][int(bis * FPS):], False)[0]
+    if not len(tafel) or tafel.mean() < .6:
+        return False
+    laengste = max((b - a for a, b in laeufe(~tafel, 1)), default=0)
+    return laengste <= 14 * FPS
+
+
+def gleicher_letzter_teil(ms, i):
+    """Kein Abspann gefunden, aber die letzten Sekunden sind in anderen Folgen Bild fuer Bild gleich: Tafeln, Logos, Senderkennung
+    (Oktoberfest 1900). Handlung ist das nie. Rueckgabe: Beginn oder None"""
+    m = ms[i]
+    a = max(0, m['dauer'] - 120)
+    zahl = auch_bei_anderen(ms, i, a, m['dauer'], 20)
+    tafel = tafeln(m['bilder'][int(a * FPS):int(a * FPS) + len(zahl)], False)[0]
+    strecken = [x for x in laeufe((zahl >= 2) | tafel, 2 * FPS) if x[1] >= len(zahl) - 4 * FPS]
+    if not strecken or (zahl[strecken[-1][0]:] >= 2).sum() < 10 * FPS:
+        return None
+    # Davor oft noch ein, zwei andere Namenstafeln auf dunklem Grund: bis zum Schwarz zurueck, mit dem sie beginnen
+    k = int(a * FPS) + strecken[-1][0]
+    b = m['bilder'][max(0, k - 20 * FPS):k].reshape(-1, 336).astype(np.int16)
+    dunkel = np.percentile(b, 96, axis=1) if len(b) else np.zeros(0)  # ohne das Senderlogo in der Ecke
+    schwarz = np.where(dunkel < 16)[0]
+    if len(schwarz):
+        x = int(schwarz[-1])
+        ruhig = b[x:].mean(1).max() < 45 and (len(b) - x < 3 or np.median(np.abs(np.diff(b[x:], axis=0)).mean(1)) < 4)
+        while x > 0 and dunkel[x - 1] < 16:
+            x -= 1
+        if ruhig:
+            k -= len(b) - x
+    return k / FPS
+
+
+def tafel_nach_intro(ms, i, funde):
+    """Direkt nach dem Titel noch eine Tafel, die in anderen Folgen an derselben Stelle steht (Mayday: "This is a true story").
+    Rueckgabe: neues Ende oder None"""
+    m, bis = ms[i], funde[i]['Intro'][1]
+    v, gut = schlussmerkmale(m, bis, bis + 15)
+    if not gut.any():
+        return None
+    zahl = np.zeros(len(v), int)
+    for j in sorted((j for j, f in enumerate(funde) if j != i and 'Intro' in f), key=lambda j: abs(j - i))[:8]:
+        ende = funde[j]['Intro'][1]
+        w, g = schlussmerkmale(ms[j], ende - 10, ende + 15)
+        if g.any():
+            zahl += ((v @ w[g].T).max(1) > .95) & gut
+    tafel = tafeln(m['bilder'][int(bis * FPS):int(bis * FPS) + len(v)], False)[0]
+    erste = next((x for x in range(min(len(v), 2 * FPS + 1)) if tafel[x]), 0)  # der Titel blendet oft noch aus
+    ende = next((x for x in range(erste, len(v)) if not tafel[x]), len(v))
+    if ende - erste < 3 * FPS or ende == len(v) or (zahl[erste:ende] >= 2).sum() < 2 * FPS:
+        return None
+    return (int(bis * FPS) + ende) / FPS
+
+
+def rueckblick_kante(m, r, intro):
+    """Ein Rueckblick endet am Schwarz. Liegt das unsere nicht dort: gab es kurz vorher eins und wir enden mitten in einer Einstellung,
+    laeuft schon die neue Folge (Scorpion). Kommt erst kurz danach eins, fehlte noch ein Stueck (Chicago Fire). Rueckgabe: Ende"""
+    bild, k, weit = m['bilder'], int(r[1] * FPS), 8 * FPS
+    if k < 20 * FPS or k + weit >= len(bild) or 'Texttafel' in r[3]:
+        return r[1]
+    schwarz = bild[k - weit:k + weit].reshape(-1, 336).max(1) < 16
+    if schwarz[weit - 3:weit + 3].any():
+        return r[1]
+    x, y = bild[k - 2].astype(float).ravel(), bild[k + 1].astype(float).ravel()
+    schnitt = x.std() < 3 or y.std() < 3 or np.corrcoef(x, y)[0, 1] < .9
+    davor, danach = np.where(schwarz[:weit])[0], np.where(schwarz[weit:])[0]
+    if len(davor) and not schnitt:
+        return (k - weit + int(davor[-1]) + 1) / FPS
+    if len(danach) and not len(davor):
+        e = int(danach[0])
+        while e < weit and schwarz[weit + e]:
+            e += 1
+        ende = (k + e) / FPS
+        if not intro or not r[1] - 3 <= intro[0] < ende + 1:
+            return ende
+    return r[1]
+
+
+def abspann_pruefen(ms, funde, jf=None):
+    """Zum Schluss jeden Abspann noch einmal an den Bildern pruefen: beginnt er zu spaet, zu frueh oder hoert er zu frueh auf?"""
+    if len(ms) < 3:
+        return funde
+    aus = [f.get('Outro') for f in funde]
+    rest, n = haeufung([m['dauer'] - a[0] for m, a in zip(ms, aus) if a and a[2] == SICHER], 5)
+    ueblich = rest if n >= 5 and n >= .6 * len(ms) else None
+    out = []
+    schluss = [gleicher_letzter_teil(ms, i) if not a or a[2] == UNSICHER else None for i, a in enumerate(aus)]
+    fest = sum(x is not None for x in schluss) >= 3
+    for i, (m, f, a) in enumerate(zip(ms, funde, aus)):
+        if fest and schluss[i] is not None:
+            f = dict(f)
+            f['Outro'] = (schluss[i], m.get('angabe', m['dauer']), SICHER, 'die letzten Bilder sind in jeder Folge gleich')
+            out.append(f)
+            continue
+        if not a or a[2] == UNSICHER or m['dauer'] - a[0] > ENDE:
+            out.append(f)
+            continue
+        von, bis, warum = a[0], a[1], ''
+        spaeter = szene_am_beginn(ms, i, a, ueblich) if a[3].startswith(('Schrift auf Schwarz', 'Kapitelmarke')) else None
+        if spaeter is not None:
+            von, warum = spaeter, ', davor noch eine dunkle Szene'
+        else:
+            t = karten_vor_abspann(ms, i, von, jf[i]['Outro'][0] if jf and 'Outro' in jf[i] else None)
+            if t is not None:
+                von, warum = t, ', davor schon Titel oder Namen wie in der Staffel'
+            else:
+                t = beginn_nach_musik(ms, i, a, aus)
+                if t is not None and t < von - 20:
+                    von, warum = t, ', die gleiche Musik beginnt schon frueher'
+                elif a[3].startswith('kurze Schrift') and ueblich and ueblich - (m['dauer'] - von) > 15:
+                    # nur die letzten Tafeln, der Abspann davor laeuft ueber Bildern (Profiling Paris): zum Schnitt, wo er sonst beginnt
+                    k = int((m['dauer'] - ueblich - 4) * FPS)
+                    d = np.abs(np.diff(m['bilder'][k:k + 8 * FPS].astype(np.int16), axis=0)).mean((1, 2))
+                    von, warum = (k + int(d.argmax()) + 1) / FPS, ', Beginn wie in der Staffel'
+        if bis_zum_schluss(m, bis):
+            bis = m.get('angabe', m['dauer'])
+        if warum or bis != a[1]:
+            f = dict(f)
+            f['Outro'] = (von, bis, SICHER if warum else a[2], a[3] + warum.replace('frueher', 'früher')) + tuple(a[4:])
+        out.append(f)
+    return out
+
+
 def umschliesst(wir, jf):
     """Jellyfins Intro ist deutlich laenger als unseres, enthaelt es und unseres ist nicht durch gleiche Bilder belegt"""
     belegt = re.search('gleiche Bilder in (?!1\\b)', wir[3]) and jf[1] - jf[0] < wir[1] - wir[0] + 15
@@ -1633,4 +1885,15 @@ def zweite_meinung(ms, funde, jf):
             if passt and not any(a in x and min(bis, x[a][1]) - max(von, x[a][0]) > 3 for a in ('Recap', 'Intro', 'Outro')):
                 neu[art] = (von, min(bis, m.get('angabe', m['dauer'])), SICHER, 'nur Jellyfin hat es gefunden, passt zur Staffel')
         out.append(neu)
-    return out
+    neu = [tafel_nach_intro(ms, i, out) if 'Intro' in x and x['Intro'][2] == SICHER else None for i, x in enumerate(out)]
+    for x, t in zip(out, neu):
+        if t is not None and not (x.get('Outro') and t > x['Outro'][0]):
+            z = x['Intro']
+            x['Intro'] = (z[0], t, SICHER, z[3] + ', danach noch eine Tafel wie in der Staffel') + tuple(z[4:])
+    for m, x in zip(ms, out):
+        r = x.get('Recap')
+        if r and r[2] != UNSICHER:
+            ende = rueckblick_kante(m, r, x.get('Intro'))
+            if abs(ende - r[1]) >= 1:
+                x['Recap'] = (r[0], ende, r[2], r[3] + ', bis zum Schwarz') + tuple(r[4:])
+    return abspann_pruefen(ms, out, jf)
