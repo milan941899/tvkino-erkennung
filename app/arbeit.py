@@ -305,6 +305,7 @@ def pruefe_staffel(j, serie, staffel, selbst):
     ms = [erkennung.laden(lager.datei(f['id'])) for f in da]
     for f, m in zip(da, ms):
         m['namen'] = kapitel(f)
+        m['pfad'] = f['pfad']  # in Zweifelsfaellen sucht die Erkennung dort nach der Schrift des Abspanns
     alle = erkennung.staffel(ms, vorige(serie, staffel)) if ms else []
     jf = []
     for f in da:

@@ -9,7 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 29                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 30                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -353,7 +353,7 @@ def benannt(ms, art, fertig):
             continue
         oft = sum(1 for x in kap if x and abs((x[1] - x[0]) - (bis - von)) <= (5 if art == 'Intro' else 60)) >= 3
         einig = f and abs(f[0] - von) <= 5 and abs(f[1] - bis) <= 5
-        out.append((von, bis, SICHER if oft or einig else MITTEL, 'Kapitel heißt so'))
+        out.append((von, bis, SICHER if oft or einig or art == 'Recap' else MITTEL, 'Kapitel heißt so'))
     return out
 
 
@@ -880,6 +880,33 @@ def merkmale(bilder):
     return v / (np.linalg.norm(v, axis=1, keepdims=True) + 1e-6), gut
 
 
+def einzelne_werten(ms, funde):
+    """Intros, die nur zu einer einzigen anderen Folge passen. Eine Titeltafel mit Schrift ist eines, gleiche Bilder nur, wenn es so lang ist
+    wie die anderen der Staffel oder nur aus Tafeln besteht. Musik allein ist keines (Ozark), und kommt dieselbe Szene einmal mitten in der
+    Folge und einmal gleich am Anfang, ist sie ein Stueck Rueckblick (Tracker)"""
+    laengen = [f[1] - f[0] for f in funde if f and f[2] == SICHER]
+    out = []
+    for i, (m, f) in enumerate(zip(ms, funde)):
+        if not f or f[2] != UNSICHER or len(ms) < 3:
+            out.append(f)
+            continue
+        tafel, schrift = tafeln(m['bilder'][int(f[0] * FPS):int(f[1] * FPS)], False)
+        if 'Titeltafel' in f[3]:
+            f = f[:2] + (SICHER, f[3] + ' mit Schrift') if schrift.sum() >= 1.5 * FPS else f
+        elif 'Bilder in' not in f[3]:
+            f = None
+        else:
+            gleich = [g for j, g in enumerate(funde) if j != i and g and g[2] == UNSICHER and abs((g[1] - g[0]) - (f[1] - f[0])) <= 3]
+            if any(min(f[0], g[0]) < 30 and max(f[0], g[0]) > 60 for g in gleich):
+                f = None
+            elif sum(abs(x - (f[1] - f[0])) <= 4 for x in laengen) >= 3:
+                f = f[:2] + (SICHER, f[3] + ', so lang wie in der Staffel')
+            elif len(tafel) and tafel.mean() >= .6:
+                f = f[:2] + (SICHER, f[3] + ', nur Tafeln')
+        out.append(f)
+    return out
+
+
 def fester_vorspann(ms, intros):
     """Folgen ohne Intro, die alle mit denselben Bildern beginnen (z. B. ein gesprochener Vorspann): das ist das Intro"""
     if len(ms) < 3:
@@ -1108,7 +1135,7 @@ def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=99):
             if bis - von >= 10 * FPS and treffer[von:bis].sum() >= 6 * FPS and anteil >= .3:
                 fund = (0.0, bis / FPS, SICHER if anteil >= .75 and bis - von >= 15 * FPS else MITTEL,
                         '%d %% der Bilder aus früheren Folgen' % round(100 * anteil))
-        zahl.append(fundstellen(v, gut, fremde, von, bis) if fund and fund[2] == MITTEL and fund[1] <= 150 else 0)
+        zahl.append(fundstellen(v, gut, fremde, von, bis) if fund and fund[2] == MITTEL else 0)
         out.append(fund)
         anteile.append(anteil if fund else 0)
         tafel, b = rueckblick_tafel(m, v, gut, fremde, [s for s in (intros[i],) if s])
@@ -1125,9 +1152,11 @@ def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=99):
     out = [f[:2] + (SICHER, f[3] + ' aus %d Stellen' % n) if f and f[2] == MITTEL and n >= (3 if f[1] <= 80 else f[1] / 12) else f for f, n in zip(out, zahl)]
     # Serien schneiden ihre Rueckblicke meist gleich lang: passt die Laenge zu mehreren sicheren, ist es einer
     sicher = [f[1] for f in out if f and f[2] == SICHER]
-    return [(f[0], f[1], SICHER, f[3] + ', passt zur Staffel') if f and f[2] == MITTEL and (
+    out = [(f[0], f[1], SICHER, f[3] + ', passt zur Staffel') if f and f[2] == MITTEL and (
         sum(abs(f[1] - x) <= 12 for x in sicher) >= max(2, .15 * len(ms)) or (q >= .55 and len(sicher) >= 2 and f[1] <= max(sicher) + 15)) else f
-            for f, q in zip(out, anteile)], quoten
+            for f, q in zip(out, anteile)]
+    # Nur eine oder zwei Stellen von frueher: die Folge wiederholt bloss eine Szene (Dark, Berlin), das soll niemand ueberspringen
+    return [None if f and f[2] == MITTEL and 1 <= n <= 2 and 'Bilder aus' in f[3] else f for f, n in zip(out, zahl)], quoten
 
 
 def bis_zum_schwarz(m, treffer, bis):
@@ -1169,7 +1198,7 @@ def staffel(ms, davor=()):
     hilfe = [(m, z['Intro'] + (SICHER, '')) for m, z in davor if 'Intro' in z][-4:]
     genau = intro_genau(ms + [m for m, _ in hilfe], inn + [f for _, f in hilfe])[:len(ms)]
     inn = intro_pruefen(ms, [f if f is a else g for f, a, g in zip(inn, erst, genau)])
-    inn = benannt(ms, 'Intro', intro_davor(ms, inn))
+    inn = benannt(ms, 'Intro', einzelne_werten(ms, intro_davor(ms, inn)))
     fest = fester_vorspann(ms, inn)
     rb, quoten = rueckblick(ms, fest, ab, davor)
     rb = benannt(ms, 'Recap', rb)
@@ -1532,6 +1561,102 @@ def intro_kanten(ms, i, wir, jf, fenster):
     return von, bis, klar and bis - von >= 5
 
 
+# ---------------------------------------------------------------- Schrift direkt im Video suchen, nur in Zweifelsfaellen
+BREIT, HOCH = 320, 180
+
+
+def fenster_wert(b, n, f, achse):
+    """Kleinster, groesster ... Wert in einem Fenster von n Pixeln"""
+    x = b
+    for d in range(1, n):
+        x = f(x, np.roll(b, -d, achse))
+    return np.roll(x, n // 2, achse)
+
+
+def striche(b):
+    """Helle Pixel in duennen Strichen: heller als die dunkelste Stelle ein paar Pixel links und rechts. Lange senkrechte Linien
+    (Baumstaemme, Tuerrahmen) sind keine Schrift"""
+    grund = fenster_wert(fenster_wert(b, 7, np.minimum, 2), 7, np.maximum, 2)
+    s = (b.astype(np.int16) - grund > 45) & (b > 110)
+    return s & ~fenster_wert(fenster_wert(s, 15, np.logical_and, 1), 15, np.logical_or, 1)
+
+
+def ist_schrift(b):
+    """Steht auf den Bildern Schrift? In ein paar Zeilen wechseln Hell und Dunkel oft, im Rest des Bildes kaum (Laub und Gitter haben
+    ueberall gleich viel). Zwischen Textzeilen ist Luft, eine Skyline oder Backsteinwand ist ein einziger hoher Streifen. Tafeln stehen im
+    naechsten Bild noch da, Rollschrift ist nur gewandert"""
+    s = striche(b)[:, 6:-6, 8:-8]
+    n, h = len(s), s.shape[1]
+    wechsel = (s[:, :, 1:] != s[:, :, :-1]).sum(2).astype(np.float32)
+    oben = np.sort(wechsel, 1)[:, -8:].mean(1)
+    dicht, menge, bleibt = oben - np.median(wechsel, 1), s.sum((1, 2)), np.zeros(n)
+    for i in np.where(menge >= 150)[0]:
+        if max((b - a for a, b in laeufe(wechsel[i] > .45 * oben[i], 1)), default=0) > 16:
+            menge[i] = 0
+    for i in np.where((menge >= 150) & (dicht >= 24) & (dicht < 38))[0]:
+        for j in (i - 1, i + 1):
+            if 0 <= j < n and menge[j] >= 25:
+                for v in range(-14, 15):
+                    x, y = s[i, max(0, v):h + min(0, v)], s[j, max(0, -v):h + min(0, -v)]
+                    bleibt[i] = max(bleibt[i], (x & y).sum() / min(x.sum() or 1e9, y.sum() or 1e9))
+    return (menge >= 150) & ((dicht >= 24) & (bleibt >= .55) | (dicht >= 38))
+
+
+def nachsehen(m, a, b):
+    """Zwischen a und b in die Videodatei schauen: je halbe Sekunde (Schrift?, Schwarz?, Szene?). Leer, wenn es nicht geht"""
+    a, b = max(0, a), min(b, m['dauer'])
+    merk = m.setdefault('nachgesehen', {})
+    if (a, b) not in merk:
+        try:
+            roh = subprocess.run(['nice', '-n', '15', 'ffmpeg', '-v', 'error', '-nostdin', '-ss', '%.2f' % a, '-t', '%.2f' % (b - a), '-i', m['pfad'],
+                                  '-an', '-sn', '-vf', 'fps=%d,scale=%d:%d:flags=area,format=gray' % (FPS, BREIT, HOCH), '-f', 'rawvideo', 'pipe:1'],
+                                 capture_output=True, timeout=300).stdout if b - a >= 2 else b''
+        except (OSError, subprocess.TimeoutExpired):
+            roh = b''
+        bild = np.frombuffer(roh, np.uint8)
+        bild = bild[:len(bild) // (BREIT * HOCH) * BREIT * HOCH].reshape(-1, HOCH, BREIT)
+        if len(bild):  # Szene: helle Flaechen, die keine Schriftstriche sind
+            merk[a, b] = ist_schrift(bild), bild.reshape(len(bild), -1).max(1) < 40, (bild > 50).mean((1, 2)) - striche(bild).mean((1, 2)) > .03
+        else:
+            merk[a, b] = (np.zeros(0, bool),) * 3
+    return merk[a, b]
+
+
+def schriftanteil(m, a, b):
+    """Anteil der Zeit zwischen a und b, in der Schrift zu sehen ist"""
+    schrift = nachsehen(m, a, b)[0]
+    return float(schrift.mean()) if len(schrift) else 0
+
+
+def schriftstrecken(m, a, b, weiter=6):
+    """[(Beginn, Ende)] der Strecken mit laufender Schrift. Beginnt sie schon am Rand, wird davor weitergesucht. Kurze Aufschriften und
+    Untertitel zaehlen nicht, der Beginn liegt am Schwarz davor"""
+    schrift, schwarz, _ = nachsehen(m, a, b)
+    a = max(0, a)
+    if not len(schrift):
+        return []
+    for _ in range(weiter):
+        if a <= 0 or not schrift[:6 * FPS].any():
+            break
+        neu = max(0, a - 40)
+        x, y, _ = nachsehen(m, neu, a)
+        if not len(x):
+            break
+        soll = int(round((a - neu) * FPS))  # manchmal fehlt ein Bild am Ende oder es ist eins zu viel
+        x, y = (np.r_[z, np.zeros(max(0, soll - len(z)), bool)][:soll] for z in (x, y))
+        schrift, schwarz, a = np.r_[x, schrift], np.r_[y, schwarz], neu
+    out = []
+    for von, bis in laeufe(schrift, 10 * FPS):
+        bis_ende = a + bis / FPS >= min(b, m['dauer']) - 4
+        if schrift[von:bis].sum() < 5 * FPS or schrift[von:bis].mean() < .4 or bis - von < (8 if bis_ende else 14) * FPS:
+            continue
+        k = von
+        while k > 0 and schwarz[k - 1] and von - k < 10 * FPS:
+            k -= 1
+        out.append((a + k / FPS, a + bis / FPS, a + von / FPS))
+    return out
+
+
 # ---------------------------------------------------------------- letzte Pruefung des Abspanns an den Bildern der Staffel
 def schlussmerkmale(m, von, bis):
     """Wie merkmale, aber auch fuer kleine Schrift auf Schwarz, deren Bilder fast nur dunkel sind"""
@@ -1773,6 +1898,97 @@ def abspann_pruefen(ms, funde, jf=None):
     return out
 
 
+def schrift_pruefen(ms, funde, jf):
+    """Wo der Abspann zweifelhaft ist, in der Videodatei nachsehen, ab wann wirklich Namen laufen, auch ueber Bildern (The Grand Tour,
+    Profiling Paris). Zweifelhaft heisst: nicht sicher, nur an der Musik erkannt, weit weg vom Ueblichen der Staffel oder gar nicht da"""
+    aus = [f.get('Outro') for f in funde]
+    rest, n = haeufung([m['dauer'] - a[0] for m, a in zip(ms, aus) if a and a[2] == SICHER], 6)
+    ueblich = rest if n >= 4 and n >= .5 * len(ms) else None
+    out = []
+    for m, f, a, j in zip(ms, funde, aus, jf):
+        d, j = m['dauer'], j.get('Outro')
+        ende = m.get('angabe', d)
+        out.append(f)
+        if 'pfad' not in m or (a and d - a[0] > ENDE) or (not a and ueblich is None):
+            continue
+        if not a:
+            strecken = [x for x in schriftstrecken(m, d - ueblich - 25, d) if abs(d - x[0] - ueblich) <= 12 or (x[1] >= d - 6 and d - x[0] <= ueblich + 60)]
+            if strecken:
+                out[-1] = dict(f, Outro=(strecken[0][0], ende, SICHER, 'Schrift im Bild bis zum Schluss' if abs(d - strecken[0][0] - ueblich) > 12 else
+                                         'Schrift im Bild, gleich weit vor dem Ende wie in der Staffel'))
+            continue
+        fremd = ueblich is not None and abs(d - a[0] - ueblich) > 8
+        if a[2] == SICHER and not fremd and not re.match('gleiche Musik|Kapitel heißt|Zeit von Jellyfin, die Musik', a[3]):
+            continue
+        punkte = [a[0]] + ([j[0]] if j and abs(j[0] - a[0]) <= 200 else []) + ([d - ueblich] if fremd and ueblich <= ENDE else [])
+        strecken = schriftstrecken(m, min(punkte) - 20, max(punkte) + 25)
+        neu = grund = None
+        drin = [x for x in strecken if x[0] - 8 <= a[0] <= x[1] + (15 if x[1] - x[0] >= 30 else 8)]
+        if drin:
+            x = drin[-1]
+            # Aussetzer bei blasser Schrift (Elite): beginnt kurz davor schon eine Strecke genau dort, wo es in der Staffel ueblich ist?
+            x = next((y for y in strecken if ueblich is not None and y[0] < x[0] and x[0] - y[1] <= 20 and abs(d - y[0] - ueblich) <= 8 <
+                      abs(d - x[0] - ueblich)), x)
+            besser = ueblich is not None and abs(d - x[0] - ueblich) < abs(d - a[0] - ueblich) - 3
+            einig = a[2] == SICHER and j and abs(j[0] - a[0]) <= 3
+            if a[0] - x[2] <= 1.5:
+                if a[2] != SICHER:
+                    neu, grund = a[0], a[3].split(', Jellyfin hat')[0] + ', dort beginnt die Schrift'
+            elif (besser and (a[0] - x[0] > 8 or a[3].startswith('gleiche Musik')) if einig or (fremd and a[2] == SICHER) else
+                  a[0] - x[0] <= 12 or besser or ueblich is None or fremd or (j and abs(j[0] - x[0]) <= 4)) and (
+                    schriftanteil(m, x[2], a[0]) >= (.6 if einig else .5)):
+                neu, grund = x[0], 'Schrift im Bild beginnt schon dort'
+        elif fremd or a[2] != SICHER:
+            passt = [x for x in strecken if (ueblich is not None and abs(d - x[0] - ueblich) <= 12) or (j and abs(j[0] - x[0]) <= 4)]
+            if passt and not (ueblich is not None and not fremd):
+                # Laufen dazwischen nur Schwarz und kleine Titel, ist das schon der Abspann (Lupin, Pine Gap). Es muss noch eine Szene kommen
+                t, szene = passt[-1][0], nachsehen(m, a[0] + 1, passt[-1][0])[2]
+                if t > a[0] and (a[2] != SICHER or (j and abs(j[0] - t) <= 4) or (len(szene) and szene.mean() >= .3)):
+                    neu, grund = t, 'Schrift im Bild beginnt erst dort'
+        if neu is not None:
+            out[-1] = dict(f, Outro=(neu, a[1] if a[1] >= d - 1 or neu <= a[0] else ende, SICHER, grund))
+    return out
+
+
+def klare_faelle(ms, funde, jf):
+    """Wacklig heisst nur: Jellyfin sagt etwas anderes. Liegen beide dicht beieinander oder sitzt unsere Zeit in der ganzen Staffel auf die
+    Sekunde gleich, ist das kein Zweifel mehr"""
+    reste = [m['dauer'] - f['Outro'][0] if 'Outro' in f else None for m, f in zip(ms, funde)]
+    for i, (m, f, j) in enumerate(zip(ms, funde, jf)):
+        for art in ('Recap', 'Intro', 'Outro'):
+            a, b = f.get(art), j.get(art)
+            if not a or not b or a[2] != WACKLIG or len(a) > 4:
+                continue
+            klar = ''
+            if art == 'Outro':
+                gleich = sum(abs(r - reste[i]) <= 1.5 for k, r in enumerate(reste) if k != i and r is not None and funde[k]['Outro'][2] == SICHER)
+                if abs(a[0] - b[0]) <= 4:
+                    klar = 'fast wie Jellyfin'
+                elif gleich >= 4:
+                    klar = 'in der Staffel auf die Sekunde gleich'
+                elif a[0] <= b[0] and b[1] < a[1] - 30:
+                    klar = 'Jellyfin hat nur ein Stück davon'
+            elif art == 'Recap':
+                klar = 'fast wie Jellyfin' if abs(a[1] - b[1]) <= 5 else ''
+            elif max(abs(a[0] - b[0]), abs(a[1] - b[1])) <= 6 and bildwechsel(m['bilder'], int(round(a[1] * FPS))):
+                klar = 'fast wie Jellyfin, endet am Schnitt'
+            if klar:
+                f[art] = (a[0], a[1], SICHER, a[3].split(', Jellyfin hat')[0] + ', ' + klar)
+    return funde
+
+
+def intro_nach_laenge(wir, jf, laengen):
+    """Die Intros einer Staffel sind gleich lang. Weicht nur eine der beiden Zeiten davon ab, stimmt die andere.
+    laengen: die sicheren Intros der anderen Folgen. Rueckgabe: 'wir', 'jellyfin' oder None"""
+    if len(laengen) < 2:
+        return None
+    typ = float(np.median(laengen))
+    if sum(abs(x - typ) <= 5 for x in laengen) < max(2, .6 * len(laengen)):
+        return None
+    a, b = abs(wir[1] - wir[0] - typ), abs(jf[1] - jf[0] - typ)
+    return 'wir' if a <= 5 and b >= a + 3 else 'jellyfin' if a > 6 and b <= 4 else None
+
+
 def umschliesst(wir, jf):
     """Jellyfins Intro ist deutlich laenger als unseres, enthaelt es und unseres ist nicht durch gleiche Bilder belegt"""
     belegt = re.search('gleiche Bilder in (?!1\\b)', wir[3]) and jf[1] - jf[0] < wir[1] - wir[0] + 15
@@ -1865,7 +2081,22 @@ def zweite_meinung(ms, funde, jf):
                     d = (von - wir[0], 0 if art == 'Outro' else bis - wir[1])
                     if wir[2] == SICHER and sum(abs(d[0] - a) <= 2 + .12 * abs(d[0]) and abs(d[1] - b) <= 2 for a, b in weg.get(art, [])) >= 5:
                         continue
+                    if art == 'Intro' and wir[2] == SICHER:
+                        besser = intro_nach_laenge(wir, (von, bis), [z[1] - z[0] for n, z in sicher(art) if n is not m]) if 'gleiche Bilder in' in wir[3] else (
+                            # nur an der Musik erkannt, in der ganzen Staffel keine gleichen Bilder: das laengere Stueck umfasst unseres (Peaky Blinders)
+                            'jellyfin' if not belegt and von <= wir[0] + 3 and bis >= wir[1] - 1 and bis - von >= wir[1] - wir[0] + 5 else None)
+                        if 'Titeltafel mit Schrift' in wir[3]:
+                            neu[art] = wir  # Jellyfin nimmt die Musik der naechsten Szene noch mit (Ozark)
+                            continue
+                        if besser == 'wir':
+                            neu[art] = (wir[0], wir[1], SICHER, wir[3] + ', so lang wie in der Staffel')
+                            continue
+                        if besser:
+                            neu[art] = (von, bis, SICHER, 'Zeit von Jellyfin, ' + ('so lang wie in der Staffel' if belegt else 'bei uns nur ein Teil der Musik'), tuple(wir[:2]))
+                            continue
                     besser, klar = schiedsrichter(m, art, wir, (von, bis), [(n, z) for n, z in sicher(art) if n is not m])
+                    if not klar and wir[2] == UNSICHER:
+                        continue  # zwei unsichere Zeiten, die sich widersprechen: keine davon eintragen (Ozark)
                     if not klar and wir[2] == SICHER:
                         besser = 'wir'
                     if besser == 'wir':
@@ -1891,9 +2122,12 @@ def zweite_meinung(ms, funde, jf):
             z = x['Intro']
             x['Intro'] = (z[0], t, SICHER, z[3] + ', danach noch eine Tafel wie in der Staffel') + tuple(z[4:])
     for m, x in zip(ms, out):
-        r = x.get('Recap')
+        r, t = x.get('Recap'), x.get('Intro')
+        if r and t and r[2] != UNSICHER and t[2] == SICHER and t[0] > 20 and 1 <= t[0] - r[1] <= 10:
+            x['Recap'] = (r[0], t[0], r[2], r[3] + ', bis zum Intro') + tuple(r[4:])  # dazwischen nur Schwarz oder der Rest davon
+            continue
         if r and r[2] != UNSICHER:
             ende = rueckblick_kante(m, r, x.get('Intro'))
             if abs(ende - r[1]) >= 1:
                 x['Recap'] = (r[0], ende, r[2], r[3] + ', bis zum Schwarz') + tuple(r[4:])
-    return abspann_pruefen(ms, out, jf)
+    return klare_faelle(ms, schrift_pruefen(ms, abspann_pruefen(ms, out, jf), jf), jf)
