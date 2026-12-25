@@ -9,7 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-REGELN = 30                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
+REGELN = 31                 # hochzaehlen, wenn sich die Auswertung aendert: dann wird alles neu verglichen
 FPS = 2
 KERNE = int(os.environ.get('KERNE', max(1, (os.cpu_count() or 2) - 2)))
 ENDE = 600                 # so viele Sekunden am Schluss werden fuer den Abspann genau angesehen
@@ -955,7 +955,7 @@ def fester_vorspann(ms, intros):
     return out
 
 
-def rueckblick_tafel(m, v, gut, kartei, weg):
+def rueckblick_tafel(m, v, gut, kartei, weg, vorn=0):
     """Schnelle Rueckblicke: vor einer schwarzen Stelle viele bekannte Bilder, danach ploetzlich keine mehr.
     Rueckgabe ((Ende, Anteil davor, Anteil danach, Zahl der bekannten Bilder, Beginn) oder None, bekannte Bilder)"""
     n = 400 * FPS
@@ -969,7 +969,7 @@ def rueckblick_tafel(m, v, gut, kartei, weg):
         if len(w):
             bekannt |= (v @ w.T).max(1) > .92
     bekannt &= gut
-    start = 15 * FPS  # davor liegen Senderlogo und Titel
+    start = max(15 * FPS, vorn)  # davor liegen Senderlogo und Titel oder der ganze Vorspann
     schwarz = (b.reshape(n, -1) < 14).mean(1) > .9
     best = None
     for a, c in laeufe(schwarz, 1):
@@ -1046,7 +1046,8 @@ def deutliches_ende(f, v, gut, kartei, intro):
     a = int(f[1] * FPS)
     b = int(intro[1] * FPS) if intro and -3 <= intro[0] - f[1] <= 10 else a
     teile = []
-    for x, y in ((3 * FPS, a), (b + 2 * FPS, b + 62 * FPS)):
+    vorn = int(intro[1] * FPS) if intro and intro[0] <= 5 and intro[1] <= f[1] - 10 else 3 * FPS
+    for x, y in ((vorn, a), (b + 2 * FPS, b + 62 * FPS)):
         if gut[x:y].sum() < 10 * FPS:
             return False
         t = np.zeros(len(v[x:y]), bool)
@@ -1106,6 +1107,9 @@ def fundstellen(v, gut, kartei, von, bis, gleich=.955):
     return len(stellen)
 
 
+EINE_SZENE = ', nur eine Szene'
+
+
 def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=99):
     """Bilder vom Anfang, die schon in frueheren Folgen der Staffel zu sehen waren"""
     out, kartei, anteile, quoten, tafeln, bekannte, stellen = [], [], [], [], [], [], []
@@ -1127,23 +1131,34 @@ def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=99):
         treffer[:3 * FPS] = False
         m['gesehen'] = (treffer, gut[:n])
         fund = None
-        strecken = laeufe(treffer, 20 * FPS)
-        if strecken and strecken[0][0] <= 25 * FPS:
+        # Erst der Vorspann, gleich danach der Rueckblick (Homeland): die Suche beginnt dahinter neu
+        t = intros[i]
+        vorn = int(t[1] * FPS) if t and t[2] == SICHER and t[0] <= 5 and t[1] - t[0] >= 20 else 0
+        strecken, mind = [x for x in laeufe(treffer, 20 * FPS)[:1] if x[0] <= 25 * FPS], .3
+        if not strecken and vorn:
+            mind = .5  # das immer gleiche Studio bringt es auf ein Drittel (The Grand Tour)
+            dahinter = treffer.copy()
+            dahinter[:vorn] = False
+            strecken = [x for x in laeufe(dahinter, 20 * FPS)[:1] if x[0] <= vorn + 25 * FPS]
+        if strecken:
             von, bis = strecken[0]
             bis = bis_zum_schwarz(m, treffer, bis)
             anteil = treffer[von:bis].sum() / max(1, gut[von:bis].sum())
-            if bis - von >= 10 * FPS and treffer[von:bis].sum() >= 6 * FPS and anteil >= .3:
+            if bis - von >= 10 * FPS and treffer[von:bis].sum() >= 6 * FPS and anteil >= mind:
                 fund = (0.0, bis / FPS, SICHER if anteil >= .75 and bis - von >= 15 * FPS else MITTEL,
                         '%d %% der Bilder aus früheren Folgen' % round(100 * anteil))
         zahl.append(fundstellen(v, gut, fremde, von, bis) if fund and fund[2] == MITTEL else 0)
         out.append(fund)
         anteile.append(anteil if fund else 0)
         tafel, b = rueckblick_tafel(m, v, gut, fremde, [s for s in (intros[i],) if s])
+        if not tafel and vorn:
+            tafel, b = rueckblick_tafel(m, v, gut, fremde, [intros[i]], vorn)
+            tafel = tafel if tafel and tafel[1] >= .5 else None
         tafeln.append(tafel)
         bekannte.append(b)
         stellen.append((v[:400 * FPS], gut[:400 * FPS], fremde))
-        ab15 = slice(15 * FPS, 60 * FPS)
-        quoten.append(float(treffer[ab15].sum() / gut[ab15].sum()) if kartei and len(treffer) >= 60 * FPS and gut[ab15].sum() > 20 * FPS else None)
+        ab15 = slice(max(15 * FPS, vorn), max(15 * FPS, vorn) + 45 * FPS)
+        quoten.append(float(treffer[ab15].sum() / gut[ab15].sum()) if kartei and len(treffer) >= ab15.stop and gut[ab15].sum() > 20 * FPS else None)
         # Vorspann, Intro und Abspann dieser Folge gehoeren nicht in die Kartei
         kartei.append(v[fuer_kartei(gut, (intros[i], abspaenne[i]))])
     out = texttafel(ms, tafeln_werten(out, tafeln), tafeln, bekannte)
@@ -1155,8 +1170,9 @@ def rueckblick(ms, intros, abspaenne, davor=(), gleich=.955, frueher=99):
     out = [(f[0], f[1], SICHER, f[3] + ', passt zur Staffel') if f and f[2] == MITTEL and (
         sum(abs(f[1] - x) <= 12 for x in sicher) >= max(2, .15 * len(ms)) or (q >= .55 and len(sicher) >= 2 and f[1] <= max(sicher) + 15)) else f
             for f, q in zip(out, anteile)]
-    # Nur eine oder zwei Stellen von frueher: die Folge wiederholt bloss eine Szene (Dark, Berlin), das soll niemand ueberspringen
-    return [None if f and f[2] == MITTEL and 1 <= n <= 2 and 'Bilder aus' in f[3] else f for f, n in zip(out, zahl)], quoten
+    # Nur eine oder zwei Stellen von frueher: die Folge wiederholt bloss eine Szene (Dark, Berlin). Sagt auch Jellyfin nichts anderes,
+    # faellt sie in zweite_meinung weg
+    return [f[:3] + (f[3] + EINE_SZENE,) if f and f[2] == MITTEL and 1 <= n <= 2 and 'Bilder aus' in f[3] else f for f, n in zip(out, zahl)], quoten
 
 
 def bis_zum_schwarz(m, treffer, bis):
@@ -1918,7 +1934,7 @@ def schrift_pruefen(ms, funde, jf):
                                          'Schrift im Bild, gleich weit vor dem Ende wie in der Staffel'))
             continue
         fremd = ueblich is not None and abs(d - a[0] - ueblich) > 8
-        if a[2] == SICHER and not fremd and not re.match('gleiche Musik|Kapitel heißt|Zeit von Jellyfin, die Musik', a[3]):
+        if a[2] == SICHER and not fremd and not re.search('^gleiche Musik|^Kapitel heißt|^Zeit von Jellyfin, die Musik|Jellyfin hat eine andere Zeit', a[3]):
             continue
         punkte = [a[0]] + ([j[0]] if j and abs(j[0] - a[0]) <= 200 else []) + ([d - ueblich] if fremd and ueblich <= ENDE else [])
         strecken = schriftstrecken(m, min(punkte) - 20, max(punkte) + 25)
@@ -2123,6 +2139,11 @@ def zweite_meinung(ms, funde, jf):
             x['Intro'] = (z[0], t, SICHER, z[3] + ', danach noch eine Tafel wie in der Staffel') + tuple(z[4:])
     for m, x in zip(ms, out):
         r, t = x.get('Recap'), x.get('Intro')
+        if r and EINE_SZENE in r[3]:
+            if r[2] == MITTEL and 'Jellyfin' not in r[3]:
+                del x['Recap']
+                continue
+            r = x['Recap'] = r[:3] + (r[3].replace(EINE_SZENE, ''),) + tuple(r[4:])
         if r and t and r[2] != UNSICHER and t[2] == SICHER and t[0] > 20 and 1 <= t[0] - r[1] <= 10:
             x['Recap'] = (r[0], t[0], r[2], r[3] + ', bis zum Intro') + tuple(r[4:])  # dazwischen nur Schwarz oder der Rest davon
             continue
